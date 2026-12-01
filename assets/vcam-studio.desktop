@@ -1,0 +1,22 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=vcam Studio
+GenericName=Virtual Webcam
+Comment=Upload images or videos and control the vcam virtual webcam
+Exec=/home/user/vcam/scripts/launch_studio.sh
+Icon=/home/user/vcam/assets/vcam-studio.svg
+Terminal=false
+StartupNotify=true
+StartupWMClass=vcam-studio
+Categories=AudioVideo;Video;
+Keywords=webcam;camera;vcam;virtual;video;meeting;
+Actions=OpenProbe;StopCamera;
+
+[Desktop Action OpenProbe]
+Name=Open Verification Probe
+Exec=/home/user/vcam/scripts/launch_studio.sh --probe
+
+[Desktop Action StopCamera]
+Name=Stop Virtual Camera
+Exec=/home/user/vcam/scripts/launch_studio.sh --stop

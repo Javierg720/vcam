@@ -1,0 +1,197 @@
+{
+  "id": "chicony_integrated_720p",
+  "display_name": "Integrated Camera",
+  "vendor": "Chicony Electronics Co., Ltd.",
+  "model": "Integrated Camera",
+  "vid": "04f2",
+  "pid": "b6d9",
+  "bus_info": "usb-0000:00:14.0-8",
+  "sensor_seed": 7419084523167048921,
+  "native_mode": {
+    "width": 1280,
+    "height": 720,
+    "fps": 30
+  },
+  "default_format": "MJPG",
+  "modes": [
+    { "width": 1280, "height": 720, "fps": [30, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 640,  "height": 480, "fps": [30, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 640,  "height": 360, "fps": [30, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 320,  "height": 240, "fps": [30, 15], "formats": ["MJPG", "YUYV"] }
+  ],
+  "controls": [
+    {
+      "key": "brightness",
+      "cid": 9963776,
+      "name": "Brightness",
+      "type": "integer",
+      "min": -64,
+      "max": 64,
+      "step": 1,
+      "default": 0
+    },
+    {
+      "key": "contrast",
+      "cid": 9963777,
+      "name": "Contrast",
+      "type": "integer",
+      "min": 0,
+      "max": 64,
+      "step": 1,
+      "default": 32
+    },
+    {
+      "key": "saturation",
+      "cid": 9963778,
+      "name": "Saturation",
+      "type": "integer",
+      "min": 0,
+      "max": 128,
+      "step": 1,
+      "default": 64
+    },
+    {
+      "key": "white_balance_automatic",
+      "cid": 9963788,
+      "name": "White Balance, Automatic",
+      "type": "boolean",
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "default": 1
+    },
+    {
+      "key": "gain",
+      "cid": 9963795,
+      "name": "Gain",
+      "type": "integer",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 20
+    },
+    {
+      "key": "power_line_frequency",
+      "cid": 9963800,
+      "name": "Power Line Frequency",
+      "type": "menu",
+      "min": 0,
+      "max": 2,
+      "step": 1,
+      "default": 2,
+      "menu_items": [
+        { "index": 0, "label": "Disabled" },
+        { "index": 1, "label": "50 Hz" },
+        { "index": 2, "label": "60 Hz" }
+      ]
+    },
+    {
+      "key": "white_balance_temperature",
+      "cid": 9963802,
+      "name": "White Balance Temperature",
+      "type": "integer",
+      "min": 2800,
+      "max": 6500,
+      "step": 10,
+      "default": 4600
+    },
+    {
+      "key": "sharpness",
+      "cid": 9963803,
+      "name": "Sharpness",
+      "type": "integer",
+      "min": 0,
+      "max": 6,
+      "step": 1,
+      "default": 3
+    },
+    {
+      "key": "backlight_compensation",
+      "cid": 9963804,
+      "name": "Backlight Compensation",
+      "type": "integer",
+      "min": 0,
+      "max": 2,
+      "step": 1,
+      "default": 1
+    },
+    {
+      "key": "auto_exposure",
+      "cid": 10094849,
+      "name": "Auto Exposure",
+      "type": "menu",
+      "min": 0,
+      "max": 3,
+      "step": 1,
+      "default": 3,
+      "menu_items": [
+        { "index": 1, "label": "Manual Mode" },
+        { "index": 3, "label": "Aperture Priority Mode" }
+      ]
+    },
+    {
+      "key": "exposure_time_absolute",
+      "cid": 10094850,
+      "name": "Exposure Time, Absolute",
+      "type": "integer",
+      "min": 1,
+      "max": 5000,
+      "step": 1,
+      "default": 157
+    },
+    {
+      "key": "exposure_dynamic_framerate",
+      "cid": 10094851,
+      "name": "Exposure, Dynamic Framerate",
+      "type": "boolean",
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "default": 1
+    }
+  ],
+  "sensor": {
+    "dsnu_sigma": 0.0042,
+    "prnu_sigma": 0.0085,
+    "col_fpn_sigma": 0.0024,
+    "iso_base": 100.0,
+    "iso_max": 4800.0,
+    "luma_ref": 0.44,
+    "shot_noise_k": 0.00038,
+    "read_noise_k": 0.0065,
+    "black_pedestal": 0.016
+  },
+  "optics": {
+    "barrel_k1": -0.095,
+    "barrel_k2": 0.018,
+    "vignette_strength": 0.30,
+    "vignette_fourth": 0.08,
+    "lca_red": 0.0052,
+    "lca_blue": -0.0058,
+    "corner_softness": 0.62,
+    "overscan_margin": 0.06
+  },
+  "temporal": {
+    "rolling_shutter_readout": 0.80,
+    "rolling_shutter_gain": 1.15,
+    "jitter_sigma": 1.10,
+    "jitter_stiffness": 7.0,
+    "jitter_damping": 4.8,
+    "ae_target_luma": 0.45,
+    "ae_overshoot": 0.28,
+    "af_optimal_focus": 60,
+    "af_hunt_amplitude": 0.0,
+    "awb_ref_temp_k": 4600.0,
+    "scene_change_luma_thresh": 0.08,
+    "scene_change_chroma_thresh": 0.05
+  },
+  "pacer": {
+    "jitter_fraction": 0.02,
+    "drop_probability": 0.003
+  },
+  "encoder": {
+    "mjpeg_quality": 78,
+    "keyframe_interval_min": 15,
+    "keyframe_interval_max": 30
+  }
+}

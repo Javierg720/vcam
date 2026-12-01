@@ -1,0 +1,14 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BIN="$SCRIPT_DIR/target/release/vcam"
+SO="$SCRIPT_DIR/lib/libvcam_v4l2.so"
+
+if [ ! -x "$BIN" ] || [ ! -f "$SO" ]; then
+    printf '[vcam] building release binary and V4L2 shim...\n' >&2
+    (cd "$SCRIPT_DIR" && cargo build --release >&2)
+fi
+
+export VCAM_ROOT="$SCRIPT_DIR"
+exec "$BIN" "$@"

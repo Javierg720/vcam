@@ -1,0 +1,250 @@
+{
+  "id": "logitech_c920",
+  "display_name": "HD Pro Webcam C920",
+  "vendor": "Logitech, Inc.",
+  "model": "HD Pro Webcam C920",
+  "vid": "046d",
+  "pid": "082d",
+  "bus_info": "usb-0000:00:14.0-4",
+  "sensor_seed": 13946285710492831573,
+  "native_mode": {
+    "width": 1280,
+    "height": 720,
+    "fps": 30
+  },
+  "default_format": "MJPG",
+  "modes": [
+    { "width": 1920, "height": 1080, "fps": [30, 24, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 1280, "height": 720,  "fps": [30, 24, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 960,  "height": 540,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] },
+    { "width": 800,  "height": 600,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] },
+    { "width": 640,  "height": 480,  "fps": [30, 24, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 640,  "height": 360,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] },
+    { "width": 320,  "height": 240,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] }
+  ],
+  "controls": [
+    {
+      "key": "brightness",
+      "cid": 9963776,
+      "name": "Brightness",
+      "type": "integer",
+      "min": 0,
+      "max": 255,
+      "step": 1,
+      "default": 128
+    },
+    {
+      "key": "contrast",
+      "cid": 9963777,
+      "name": "Contrast",
+      "type": "integer",
+      "min": 0,
+      "max": 255,
+      "step": 1,
+      "default": 128
+    },
+    {
+      "key": "saturation",
+      "cid": 9963778,
+      "name": "Saturation",
+      "type": "integer",
+      "min": 0,
+      "max": 255,
+      "step": 1,
+      "default": 128
+    },
+    {
+      "key": "white_balance_automatic",
+      "cid": 9963788,
+      "name": "White Balance, Automatic",
+      "type": "boolean",
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "default": 1
+    },
+    {
+      "key": "gain",
+      "cid": 9963795,
+      "name": "Gain",
+      "type": "integer",
+      "min": 0,
+      "max": 255,
+      "step": 1,
+      "default": 64
+    },
+    {
+      "key": "power_line_frequency",
+      "cid": 9963800,
+      "name": "Power Line Frequency",
+      "type": "menu",
+      "min": 0,
+      "max": 2,
+      "step": 1,
+      "default": 2,
+      "menu_items": [
+        { "index": 0, "label": "Disabled" },
+        { "index": 1, "label": "50 Hz" },
+        { "index": 2, "label": "60 Hz" }
+      ]
+    },
+    {
+      "key": "white_balance_temperature",
+      "cid": 9963802,
+      "name": "White Balance Temperature",
+      "type": "integer",
+      "min": 2000,
+      "max": 6500,
+      "step": 10,
+      "default": 4000
+    },
+    {
+      "key": "sharpness",
+      "cid": 9963803,
+      "name": "Sharpness",
+      "type": "integer",
+      "min": 0,
+      "max": 255,
+      "step": 1,
+      "default": 128
+    },
+    {
+      "key": "backlight_compensation",
+      "cid": 9963804,
+      "name": "Backlight Compensation",
+      "type": "integer",
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "default": 0
+    },
+    {
+      "key": "auto_exposure",
+      "cid": 10094849,
+      "name": "Auto Exposure",
+      "type": "menu",
+      "min": 0,
+      "max": 3,
+      "step": 1,
+      "default": 3,
+      "menu_items": [
+        { "index": 1, "label": "Manual Mode" },
+        { "index": 3, "label": "Aperture Priority Mode" }
+      ]
+    },
+    {
+      "key": "exposure_time_absolute",
+      "cid": 10094850,
+      "name": "Exposure Time, Absolute",
+      "type": "integer",
+      "min": 3,
+      "max": 2047,
+      "step": 1,
+      "default": 250
+    },
+    {
+      "key": "exposure_dynamic_framerate",
+      "cid": 10094851,
+      "name": "Exposure, Dynamic Framerate",
+      "type": "boolean",
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "default": 1
+    },
+    {
+      "key": "pan_absolute",
+      "cid": 10094856,
+      "name": "Pan, Absolute",
+      "type": "integer",
+      "min": -36000,
+      "max": 36000,
+      "step": 3600,
+      "default": 0
+    },
+    {
+      "key": "tilt_absolute",
+      "cid": 10094857,
+      "name": "Tilt, Absolute",
+      "type": "integer",
+      "min": -36000,
+      "max": 36000,
+      "step": 3600,
+      "default": 0
+    },
+    {
+      "key": "focus_absolute",
+      "cid": 10094858,
+      "name": "Focus, Absolute",
+      "type": "integer",
+      "min": 0,
+      "max": 250,
+      "step": 5,
+      "default": 60
+    },
+    {
+      "key": "focus_automatic_continuous",
+      "cid": 10094860,
+      "name": "Focus, Automatic Continuous",
+      "type": "boolean",
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "default": 1
+    },
+    {
+      "key": "zoom_absolute",
+      "cid": 10094861,
+      "name": "Zoom, Absolute",
+      "type": "integer",
+      "min": 100,
+      "max": 500,
+      "step": 1,
+      "default": 100
+    }
+  ],
+  "sensor": {
+    "dsnu_sigma": 0.0028,
+    "prnu_sigma": 0.0055,
+    "col_fpn_sigma": 0.0014,
+    "iso_base": 100.0,
+    "iso_max": 3200.0,
+    "luma_ref": 0.42,
+    "shot_noise_k": 0.00024,
+    "read_noise_k": 0.0042,
+    "black_pedestal": 0.012
+  },
+  "optics": {
+    "barrel_k1": -0.065,
+    "barrel_k2": 0.012,
+    "vignette_strength": 0.22,
+    "vignette_fourth": 0.06,
+    "lca_red": 0.0035,
+    "lca_blue": -0.0040,
+    "corner_softness": 0.45,
+    "overscan_margin": 0.08
+  },
+  "temporal": {
+    "rolling_shutter_readout": 0.72,
+    "rolling_shutter_gain": 1.0,
+    "jitter_sigma": 1.35,
+    "jitter_stiffness": 6.0,
+    "jitter_damping": 4.2,
+    "ae_target_luma": 0.46,
+    "ae_overshoot": 0.22,
+    "af_optimal_focus": 60,
+    "af_hunt_amplitude": 48.0,
+    "awb_ref_temp_k": 4200.0,
+    "scene_change_luma_thresh": 0.08,
+    "scene_change_chroma_thresh": 0.05
+  },
+  "pacer": {
+    "jitter_fraction": 0.02,
+    "drop_probability": 0.003
+  },
+  "encoder": {
+    "mjpeg_quality": 84,
+    "keyframe_interval_min": 15,
+    "keyframe_interval_max": 30
+  }
+}

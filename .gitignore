@@ -1,0 +1,6 @@
+/target/
+/var/sensors/*.fpn
+/var/sensors/*.tmp
+/var/uploads/
+/var/last_source.json
+/lib/*.so

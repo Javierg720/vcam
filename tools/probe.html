@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>vcam — Browser Verification Probe</title>
+<style>
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #111; color: #e6e6e6; margin: 16px; }
+  h1, h2 { color: #8be9fd; font-size: 16px; }
+  button { background: #2d4; color: #000; border: 0; padding: 8px 14px; font-weight: bold; cursor: pointer; }
+  video { width: 640px; max-width: 100%; height: auto; aspect-ratio: 16 / 9; background: #000; border: 1px solid #444; display: block; margin: 10px 0; }
+  pre { background: #1a1a1a; padding: 12px; border: 1px solid #333; overflow-x: auto; font-size: 12px; white-space: pre-wrap; }
+  .ok { color: #50fa7b; }
+  .fail { color: #ff5555; }
+</style>
+</head>
+<body>
+<h1>vcam Browser Verification Probe</h1>
+<button id="run-btn">Run Probe</button>
+<span id="status">Idle</span>
+<video id="preview" autoplay playsinline muted></video>
+<h2>Probe Report JSON</h2>
+<pre id="report-json">{}</pre>
+
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const videoEl = document.getElementById("preview");
+  const statusEl = document.getElementById("status");
+  const outEl = document.getElementById("report-json");
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  function setStatus(msg) { statusEl.textContent = msg; }
+
+  function dumpDevices(list) {
+    return list.map(d => ({
+      kind: d.kind,
+      label: d.label,
+      deviceId: d.deviceId,
+      groupId: d.groupId
+    }));
+  }
+
+  function waitFrames(video, count) {
+    return new Promise((resolve) => {
+      let seen = 0;
+      const timer = setTimeout(() => resolve(seen), Math.max(2500, count * 200));
+      function onFrame() {
+        seen++;
+        if (seen >= count) {
+          clearTimeout(timer);
+          resolve(seen);
+        } else {
+          video.requestVideoFrameCallback(onFrame);
+        }
+      }
+      video.requestVideoFrameCallback(onFrame);
+    });
+  }
+
+  function grabLumaGrid(video, gw = 160, gh = 90) {
+    canvas.width = gw;
+    canvas.height = gh;
+    ctx.drawImage(video, 0, 0, gw, gh);
+    const data = ctx.getImageData(0, 0, gw, gh).data;
+    const rgba = new Uint8Array(data.buffer.slice(0));
+    const luma = new Float32Array(gw * gh);
+    for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+      luma[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+    }
+    return { rgba, luma };
+  }
+
+  function frameDiffMetrics(a, b) {
+    let sumSq = 0, sumAbs = 0;
+    const n = Math.min(a.rgba.length, b.rgba.length);
+    let chCount = 0;
+    for (let i = 0; i < n; i += 4) {
+      for (let c = 0; c < 3; c++) {
+        const d = a.rgba[i + c] - b.rgba[i + c];
+        sumSq += d * d;
+        sumAbs += Math.abs(d);
+        chCount++;
+      }
+    }
+    const mse = sumSq / Math.max(1, chCount);
+    return {
+      meanAbsDelta: +(sumAbs / Math.max(1, chCount)).toFixed(4),
+      rmsDelta: +Math.sqrt(mse).toFixed(4),
+      mse: +mse.toFixed(4)
+    };
+  }
+
+  async function fetchJsonOrNull(url) {
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (r.ok) return await r.json();
+    } catch (_) {}
+    return null;
+  }
+
+  function pickTargetVideo(devices, profile, state) {
+    const vids = devices.filter(d => d.kind === "videoinput");
+    const q = params.get("device");
+    if (q) {
+      const m = vids.find(d => d.deviceId === q || d.label.includes(q));
+      if (m) return m;
+    }
+    if (profile && profile.display_name) {
+      const m = vids.find(d => d.label.includes(profile.display_name) ||
+        (profile.vid && d.label.toLowerCase().includes(profile.vid.toLowerCase())));
+      if (m) return m;
+    }
+    if (state && state.display_name) {
+      const m = vids.find(d => d.label.includes(state.display_name));
+      if (m) return m;
+    }
+    return vids[0] || null;
+  }
+
+  async function openTrack(deviceId, extraVideo = {}) {
+    const constraints = {
+      video: Object.assign(
+        {
+          deviceId: deviceId ? { exact: deviceId } : undefined,
+          pan: true,
+          tilt: true,
+          zoom: true
+        },
+        extraVideo
+      ),
+      audio: false
+    };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const track = stream.getVideoTracks()[0];
+    videoEl.srcObject = stream;
+    await videoEl.play().catch(() => {});
+    await waitFrames(videoEl, 2);
+    return { stream, track };
+  }
+
+  function stopStream(stream) {
+    if (!stream) return;
+    for (const t of stream.getTracks()) t.stop();
+    if (videoEl.srcObject === stream) videoEl.srcObject = null;
+  }
+
+  async function probeModeTable(deviceId, profile) {
+    const modeEntries = (profile && Array.isArray(profile.modes))
+      ? profile.modes
+      : [
+          { width: 1280, height: 720, fps: [30, 15] },
+          { width: 640, height: 480, fps: [30, 15] },
+          { width: 320, height: 240, fps: [30, 15] }
+        ];
+    const results = [];
+    for (const m of modeEntries) {
+      for (const fps of m.fps) {
+        let rec = { width: m.width, height: m.height, fps, resolved: false };
+        let stream = null;
+        try {
+          const opened = await openTrack(deviceId, {
+            resizeMode: { exact: "none" },
+            width: { exact: m.width },
+            height: { exact: m.height },
+            frameRate: { exact: fps }
+          });
+          stream = opened.stream;
+          const s = opened.track.getSettings();
+          rec.resolved = (s.width === m.width && s.height === m.height);
+          rec.actualWidth = s.width;
+          rec.actualHeight = s.height;
+          rec.actualFrameRate = s.frameRate;
+          rec.videoWidth = videoEl.videoWidth;
+          rec.videoHeight = videoEl.videoHeight;
+        } catch (e) {
+          rec.error = `${e.name}: ${e.message}`;
+        } finally {
+          stopStream(stream);
+        }
+        results.push(rec);
+      }
+    }
+
+    // Negative check: an unlisted resolution with resizeMode:"none" must reject
+    let negativeRejected = false;
+    let negStream = null;
+    try {
+      const opened = await openTrack(deviceId, {
+        resizeMode: { exact: "none" },
+        width: { exact: 777 },
+        height: { exact: 555 }
+      });
+      negStream = opened.stream;
+    } catch (_) {
+      negativeRejected = true;
+    } finally {
+      stopStream(negStream);
+    }
+
+    return {
+      totalTested: results.length,
+      resolvedCount: results.filter(r => r.resolved).length,
+      allResolved: results.length > 0 && results.every(r => r.resolved),
+      unsupportedModeRejected: negativeRejected,
+      modes: results
+    };
+  }
+
+  async function probeControls(track) {
+    const caps = track.getCapabilities();
+    const initialSettings = track.getSettings();
+    const results = [];
+
+    async function testConstraint(name, lowVal, highVal, restoreVal, setupBefore = null) {
+      const entry = {
+        control: name,
+        capability: caps[name],
+        fromValue: lowVal,
+        toValue: highVal,
+        resolved: false,
+        settingsAfter: null,
+        pixelsChanged: false,
+        rmsDelta: 0,
+        meanAbsDelta: 0
+      };
+      try {
+        if (setupBefore) {
+          await track.applyConstraints({ advanced: [setupBefore] });
+          await waitFrames(videoEl, 3);
+        }
+        await track.applyConstraints({ advanced: [{ [name]: lowVal }] });
+        await waitFrames(videoEl, 5);
+        const frameA = grabLumaGrid(videoEl);
+
+        await track.applyConstraints({ advanced: [{ [name]: highVal }] });
+        entry.resolved = true;
+        await waitFrames(videoEl, 6);
+        const frameB = grabLumaGrid(videoEl);
+
+        const afterSettings = track.getSettings();
+        entry.settingsAfter = afterSettings[name];
+        const diff = frameDiffMetrics(frameA, frameB);
+        entry.rmsDelta = diff.rmsDelta;
+        entry.meanAbsDelta = diff.meanAbsDelta;
+        entry.pixelsChanged = diff.rmsDelta > 1.0;
+
+        if (restoreVal !== undefined) {
+          await track.applyConstraints({ advanced: [{ [name]: restoreVal }] });
+          await waitFrames(videoEl, 3);
+        }
+      } catch (e) {
+        entry.error = `${e.name}: ${e.message}`;
+      }
+      results.push(entry);
+    }
+
+    const numericOrder = [
+      "brightness",
+      "contrast",
+      "saturation",
+      "sharpness",
+      "zoom",
+      "pan",
+      "tilt"
+    ];
+
+    for (const k of numericOrder) {
+      if (caps[k] && typeof caps[k].min === "number" && typeof caps[k].max === "number") {
+        const mn = caps[k].min, mx = caps[k].max, step = caps[k].step || 1;
+        const span = mx - mn;
+        const lowVal = mn + Math.floor((span * 0.1) / step) * step;
+        const highVal = mn + Math.floor((span * 0.9) / step) * step;
+        const defVal = initialSettings[k] !== undefined ? initialSettings[k] : mn + Math.floor((span * 0.5) / step) * step;
+        await testConstraint(k, lowVal, highVal, defVal);
+      }
+    }
+
+    if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes("manual") && caps.colorTemperature) {
+      const mn = caps.colorTemperature.min, mx = caps.colorTemperature.max, step = caps.colorTemperature.step || 10;
+      const lowK = mn + Math.floor(((mx - mn) * 0.1) / step) * step;
+      const highK = mn + Math.floor(((mx - mn) * 0.9) / step) * step;
+      await testConstraint("colorTemperature", lowK, highK, initialSettings.colorTemperature || 4000, { whiteBalanceMode: "manual" });
+      await testConstraint("whiteBalanceMode", "manual", "continuous", "continuous", { whiteBalanceMode: "manual", colorTemperature: highK });
+    }
+
+    if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes("manual") && caps.exposureTime) {
+      const mn = caps.exposureTime.min, mx = caps.exposureTime.max, step = caps.exposureTime.step || 1;
+      const lowE = Math.max(mn, 40);
+      const highE = Math.min(mx, 900);
+      await testConstraint("exposureTime", lowE, highE, initialSettings.exposureTime || 250, { exposureMode: "manual" });
+      await testConstraint("exposureMode", "manual", "continuous", "continuous", { exposureMode: "manual", exposureTime: highE });
+    }
+
+    if (Array.isArray(caps.focusMode) && caps.focusMode.includes("manual") && caps.focusDistance) {
+      const mn = caps.focusDistance.min, mx = caps.focusDistance.max, step = caps.focusDistance.step || 5;
+      const sharpF = 60;
+      const blurF = Math.min(mx, 230);
+      await testConstraint("focusDistance", sharpF, blurF, sharpF, { focusMode: "manual" });
+      await testConstraint("focusMode", "manual", "continuous", "continuous", { focusMode: "manual", focusDistance: blurF });
+    }
+
+    return {
+      testedCount: results.length,
+      allResolved: results.length > 0 && results.every(r => r.resolved),
+      allChangedPixels: results.length > 0 && results.every(r => r.pixelsChanged),
+      controls: results
+    };
+  }
+
+  async function probeInterFrameStats(numFrames = 75) {
+    // Allow 3A to settle slightly after control tests
+    await waitFrames(videoEl, 12);
+    return new Promise((resolve) => {
+      const dts = [];
+      const variances = [];
+      let prevNow = null;
+      let prevLuma = null;
+      let seen = 0;
+
+      const safety = setTimeout(finish, 12000);
+      function finish() {
+        clearTimeout(safety);
+        const dtMean = dts.reduce((a, b) => a + b, 0) / Math.max(1, dts.length);
+        const dtVar = dts.reduce((a, b) => a + (b - dtMean) * (b - dtMean), 0) / Math.max(1, dts.length);
+        const dtStd = Math.sqrt(dtVar);
+        const vMean = variances.reduce((a, b) => a + b, 0) / Math.max(1, variances.length);
+        const vMin = variances.length ? Math.min(...variances) : 0;
+        const vMax = variances.length ? Math.max(...variances) : 0;
+        const zeroDeltaFrames = variances.filter(v => v <= 1e-9).length;
+        resolve({
+          framesMeasured: seen,
+          dtMsMean: +dtMean.toFixed(3),
+          dtMsStddev: +dtStd.toFixed(3),
+          dtMsMin: dts.length ? +Math.min(...dts).toFixed(3) : 0,
+          dtMsMax: dts.length ? +Math.max(...dts).toFixed(3) : 0,
+          effectiveFps: dtMean > 0 ? +(1000.0 / dtMean).toFixed(2) : 0,
+          interFrameLumaVarianceMean: +vMean.toFixed(4),
+          interFrameLumaVarianceMin: +vMin.toFixed(4),
+          interFrameLumaVarianceMax: +vMax.toFixed(4),
+          zeroVarianceFrames: zeroDeltaFrames
+        });
+      }
+
+      function onFrame(now, metadata) {
+        const cur = grabLumaGrid(videoEl, 160, 90);
+        if (prevNow !== null && prevLuma !== null) {
+          dts.push(now - prevNow);
+          let sumSq = 0;
+          for (let i = 0; i < cur.luma.length; i++) {
+            const d = cur.luma[i] - prevLuma[i];
+            sumSq += d * d;
+          }
+          variances.push(sumSq / cur.luma.length);
+        }
+        prevNow = now;
+        prevLuma = cur.luma;
+        seen++;
+        if (seen >= numFrames) {
+          finish();
+        } else {
+          videoEl.requestVideoFrameCallback(onFrame);
+        }
+      }
+      videoEl.requestVideoFrameCallback(onFrame);
+    });
+  }
+
+  async function probeRtcStats(stream, durationMs = 2500) {
+    const pc1 = new RTCPeerConnection();
+    const pc2 = new RTCPeerConnection();
+    pc1.onicecandidate = e => { if (e.candidate) pc2.addIceCandidate(e.candidate).catch(() => {}); };
+    pc2.onicecandidate = e => { if (e.candidate) pc1.addIceCandidate(e.candidate).catch(() => {}); };
+
+    for (const track of stream.getVideoTracks()) {
+      pc1.addTrack(track, stream);
+    }
+
+    const offer = await pc1.createOffer();
+    await pc1.setLocalDescription(offer);
+    await pc2.setRemoteDescription(offer);
+    const answer = await pc2.createAnswer();
+    await pc2.setLocalDescription(answer);
+    await pc1.setRemoteDescription(answer);
+
+    await new Promise(r => setTimeout(r, 800));
+    const s1 = await pc1.getStats();
+    let bytesStart = 0, framesStart = 0, tsStart = 0;
+    s1.forEach(rep => {
+      if (rep.type === "outbound-rtp" && rep.kind === "video") {
+        bytesStart = rep.bytesSent || 0;
+        framesStart = rep.framesEncoded || rep.framesSent || 0;
+        tsStart = rep.timestamp || 0;
+      }
+    });
+
+    await new Promise(r => setTimeout(r, durationMs));
+    const s2 = await pc1.getStats();
+    const s2In = await pc2.getStats();
+    let outbound = {}, inbound = {};
+    s2.forEach(rep => {
+      if (rep.type === "outbound-rtp" && rep.kind === "video") {
+        const dtSec = Math.max(0.001, ((rep.timestamp || 0) - tsStart) / 1000.0);
+        const bitrateKbps = ((rep.bytesSent || 0) - bytesStart) * 8.0 / dtSec / 1000.0;
+        const fpsCalc = ((rep.framesEncoded || rep.framesSent || 0) - framesStart) / dtSec;
+        outbound = {
+          framesPerSecond: rep.framesPerSecond !== undefined ? +Number(rep.framesPerSecond).toFixed(2) : +fpsCalc.toFixed(2),
+          measuredFps: +fpsCalc.toFixed(2),
+          bitrateKbps: +bitrateKbps.toFixed(1),
+          bytesSent: rep.bytesSent || 0,
+          framesSent: rep.framesSent || 0,
+          framesEncoded: rep.framesEncoded || 0,
+          keyFramesEncoded: rep.keyFramesEncoded || 0,
+          frameWidth: rep.frameWidth || 0,
+          frameHeight: rep.frameHeight || 0
+        };
+      }
+    });
+    s2In.forEach(rep => {
+      if (rep.type === "inbound-rtp" && rep.kind === "video") {
+        inbound = {
+          framesPerSecond: rep.framesPerSecond || 0,
+          bytesReceived: rep.bytesReceived || 0,
+          framesReceived: rep.framesReceived || 0,
+          framesDecoded: rep.framesDecoded || 0,
+          framesDropped: rep.framesDropped || 0
+        };
+      }
+    });
+
+    pc1.close();
+    pc2.close();
+    return { outbound, inbound };
+  }
+
+  function emitReportToConsole(report) {
+    const json = JSON.stringify(report);
+    const chunkSize = 1000;
+    for (let i = 0; i < json.length; i += chunkSize) {
+      console.log("VCAM_PROBE_CHUNK:" + json.slice(i, i + chunkSize));
+    }
+    console.log("VCAM_PROBE_END");
+  }
+
+  let livePreviewStream = null;
+
+  async function startLivePreview() {
+    try {
+      stopStream(livePreviewStream);
+      livePreviewStream = null;
+      const [profile, state] = await Promise.all([
+        fetchJsonOrNull("/api/profile"),
+        fetchJsonOrNull("/api/state")
+      ]);
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const target = pickTargetVideo(devs, profile, state);
+      const opened = await openTrack(target ? target.deviceId : undefined, {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30 }
+      });
+      livePreviewStream = opened.stream;
+      const s = opened.track.getSettings();
+      setStatus(`Live preview: ${target ? target.label : "camera"} (${s.width}x${s.height}@${s.frameRate || 30}fps)`);
+    } catch (e) {
+      setStatus("Preview ready — click Run Probe (" + (e.message || e) + ")");
+    }
+  }
+
+  async function runProbe() {
+    stopStream(livePreviewStream);
+    livePreviewStream = null;
+    const mode = params.get("mode") || "full";
+    const report = {
+      timestamp: new Date().toISOString(),
+      mode,
+      enumerateBeforePermission: [],
+      enumerateAfterPermission: [],
+      targetDevice: null,
+      sharedGroupIdAudioInputs: [],
+      capabilities: null,
+      settings: null,
+      modeTable: null,
+      controls: null,
+      interFrame: null,
+      rtcStats: null,
+      error: null
+    };
+
+    try {
+      setStatus("Loading profile metadata...");
+      const [profile, state] = await Promise.all([
+        fetchJsonOrNull("/api/profile"),
+        fetchJsonOrNull("/api/state")
+      ]);
+
+      setStatus("Enumerating devices (before permission)...");
+      const before = await navigator.mediaDevices.enumerateDevices();
+      report.enumerateBeforePermission = dumpDevices(before);
+
+      // Request initial permission to unlock full labels + PTZ capabilities
+      setStatus("Requesting camera stream...");
+      let target = pickTargetVideo(before, profile, state);
+      let opened = await openTrack(target ? target.deviceId : undefined, {
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 30 }
+      });
+
+      const after = await navigator.mediaDevices.enumerateDevices();
+      report.enumerateAfterPermission = dumpDevices(after);
+
+      // If pre-permission labels were hidden and first open picked a different camera, switch to target now
+      const targetAfter = pickTargetVideo(after, profile, state);
+      if (targetAfter && targetAfter.deviceId !== opened.track.getSettings().deviceId) {
+        stopStream(opened.stream);
+        opened = await openTrack(targetAfter.deviceId, {
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30 }
+        });
+      }
+
+      const activeId = opened.track.getSettings().deviceId;
+      const activeDev = after.find(d => d.kind === "videoinput" && d.deviceId === activeId) || targetAfter;
+      report.targetDevice = activeDev ? {
+        kind: activeDev.kind,
+        label: activeDev.label,
+        deviceId: activeDev.deviceId,
+        groupId: activeDev.groupId
+      } : null;
+
+      if (activeDev && activeDev.groupId) {
+        report.sharedGroupIdAudioInputs = after
+          .filter(d => d.kind === "audioinput" && d.groupId === activeDev.groupId)
+          .map(d => ({ label: d.label, deviceId: d.deviceId, groupId: d.groupId }));
+      }
+
+      report.capabilities = opened.track.getCapabilities();
+      report.settings = opened.track.getSettings();
+
+      if (mode !== "ident") {
+        setStatus("Probing controls (applyConstraints + pixel delta)...");
+        report.controls = await probeControls(opened.track);
+
+        setStatus("Measuring inter-frame delta & variance (requestVideoFrameCallback)...");
+        report.interFrame = await probeInterFrameStats(70);
+
+        setStatus("Measuring RTCPeerConnection getStats() fps & bitrate...");
+        report.rtcStats = await probeRtcStats(opened.stream, 2400);
+
+        stopStream(opened.stream);
+
+        setStatus("Probing complete discrete mode table...");
+        report.modeTable = await probeModeTable(activeId, profile);
+      } else {
+        stopStream(opened.stream);
+      }
+
+      setStatus("Complete");
+    } catch (e) {
+      report.error = `${e.name || "Error"}: ${e.message || String(e)}`;
+      setStatus("Error: " + report.error);
+    }
+
+    outEl.textContent = JSON.stringify(report, null, 2);
+    emitReportToConsole(report);
+
+    if (params.get("autorun") !== "1") {
+      await startLivePreview();
+    }
+  }
+
+  document.getElementById("run-btn").addEventListener("click", runProbe);
+  if (params.get("autorun") === "1") {
+    window.addEventListener("load", () => { runProbe(); });
+  } else {
+    window.addEventListener("load", () => { startLivePreview(); });
+  }
+})();
+</script>
+</body>
+</html>
