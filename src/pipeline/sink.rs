@@ -63,6 +63,8 @@ pub struct V4l2Sink {
     pub backpressure_drops: u64,
 }
 
+unsafe impl Send for V4l2Sink {}
+
 impl V4l2Sink {
     pub fn open(
         dev_path: &Path,

@@ -5,6 +5,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/v4l2_bridge.c");
+    println!("cargo:rerun-if-changed=src/fast_render.c");
+    println!("cargo:rerun-if-changed=src/gpu_render.c");
     println!("cargo:rerun-if-changed=shim/vcam_shm.h");
     println!("cargo:rerun-if-changed=shim/vcam_preload.c");
 
@@ -16,6 +18,25 @@ fn main() {
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")
         .compile("v4l2_bridge");
+
+    // 1b. Compile AVX2+FMA C11 fast render, Lanczos-3 resampler, parallel MJPEG encoder,
+    //     and headless EGL_PLATFORM_SURFACELESS_MESA OpenGL ES 3.2 GPU renderer.
+    cc::Build::new()
+        .file("src/fast_render.c")
+        .file("src/gpu_render.c")
+        .flag_if_supported("-O3")
+        .flag_if_supported("-std=c11")
+        .flag_if_supported("-mavx2")
+        .flag_if_supported("-mfma")
+        .flag_if_supported("-ffast-math")
+        .flag_if_supported("-fno-stack-protector")
+        .flag_if_supported("-Wall")
+        .flag_if_supported("-Wextra")
+        .flag_if_supported("-Wno-unused-parameter")
+        .compile("fast_render");
+
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rustc-link-lib=m");
 
     // 2. Compile zero-allocation LD_PRELOAD V4L2/sysfs hardware personality shim
     //    into <repo>/lib/libvcam_v4l2.so.

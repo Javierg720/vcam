@@ -8,8 +8,8 @@
   "bus_info": "usb-0000:00:14.0-4",
   "sensor_seed": 13946285710492831573,
   "native_mode": {
-    "width": 1280,
-    "height": 720,
+    "width": 1920,
+    "height": 1080,
     "fps": 30
   },
   "default_format": "MJPG",
@@ -61,7 +61,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "default": 1
+      "default": 0
     },
     {
       "key": "gain",
@@ -126,7 +126,7 @@
       "min": 0,
       "max": 3,
       "step": 1,
-      "default": 3,
+      "default": 1,
       "menu_items": [
         { "index": 1, "label": "Manual Mode" },
         { "index": 3, "label": "Aperture Priority Mode" }
@@ -190,7 +190,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "default": 1
+      "default": 0
     },
     {
       "key": "zoom_absolute",
@@ -215,14 +215,14 @@
     "black_pedestal": 0.012
   },
   "optics": {
-    "barrel_k1": -0.065,
-    "barrel_k2": 0.012,
-    "vignette_strength": 0.22,
-    "vignette_fourth": 0.06,
-    "lca_red": 0.0035,
-    "lca_blue": -0.0040,
-    "corner_softness": 0.45,
-    "overscan_margin": 0.08
+    "barrel_k1": -0.02,
+    "barrel_k2": 0.002,
+    "vignette_strength": 0.065,
+    "vignette_fourth": 0.015,
+    "lca_red": 0.00078,
+    "lca_blue": -0.00082,
+    "corner_softness": 0.18,
+    "overscan_margin": 0.065
   },
   "temporal": {
     "rolling_shutter_readout": 0.72,
@@ -239,11 +239,11 @@
     "scene_change_chroma_thresh": 0.05
   },
   "pacer": {
-    "jitter_fraction": 0.02,
-    "drop_probability": 0.003
+    "jitter_fraction": 0.01,
+    "drop_probability": 0.0
   },
   "encoder": {
-    "mjpeg_quality": 84,
+    "mjpeg_quality": 78,
     "keyframe_interval_min": 15,
     "keyframe_interval_max": 30
   }

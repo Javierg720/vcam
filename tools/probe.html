@@ -280,24 +280,27 @@
       const mn = caps.colorTemperature.min, mx = caps.colorTemperature.max, step = caps.colorTemperature.step || 10;
       const lowK = mn + Math.floor(((mx - mn) * 0.1) / step) * step;
       const highK = mn + Math.floor(((mx - mn) * 0.9) / step) * step;
+      const origWbMode = initialSettings.whiteBalanceMode || "manual";
       await testConstraint("colorTemperature", lowK, highK, initialSettings.colorTemperature || 4000, { whiteBalanceMode: "manual" });
-      await testConstraint("whiteBalanceMode", "manual", "continuous", "continuous", { whiteBalanceMode: "manual", colorTemperature: highK });
+      await testConstraint("whiteBalanceMode", "manual", "continuous", origWbMode, { whiteBalanceMode: "manual", colorTemperature: highK });
     }
 
     if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes("manual") && caps.exposureTime) {
       const mn = caps.exposureTime.min, mx = caps.exposureTime.max, step = caps.exposureTime.step || 1;
       const lowE = Math.max(mn, 40);
       const highE = Math.min(mx, 900);
+      const origExpMode = initialSettings.exposureMode || "manual";
       await testConstraint("exposureTime", lowE, highE, initialSettings.exposureTime || 250, { exposureMode: "manual" });
-      await testConstraint("exposureMode", "manual", "continuous", "continuous", { exposureMode: "manual", exposureTime: highE });
+      await testConstraint("exposureMode", "manual", "continuous", origExpMode, { exposureMode: "manual", exposureTime: highE });
     }
 
     if (Array.isArray(caps.focusMode) && caps.focusMode.includes("manual") && caps.focusDistance) {
       const mn = caps.focusDistance.min, mx = caps.focusDistance.max, step = caps.focusDistance.step || 5;
       const sharpF = 60;
       const blurF = Math.min(mx, 230);
+      const origFocusMode = initialSettings.focusMode || "manual";
       await testConstraint("focusDistance", sharpF, blurF, sharpF, { focusMode: "manual" });
-      await testConstraint("focusMode", "manual", "continuous", "continuous", { focusMode: "manual", focusDistance: blurF });
+      await testConstraint("focusMode", "manual", "continuous", origFocusMode, { focusMode: "manual", focusDistance: blurF });
     }
 
     return {
@@ -455,8 +458,8 @@
       const devs = await navigator.mediaDevices.enumerateDevices();
       const target = pickTargetVideo(devs, profile, state);
       const opened = await openTrack(target ? target.deviceId : undefined, {
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
         frameRate: { ideal: 30 }
       });
       livePreviewStream = opened.stream;
@@ -502,8 +505,8 @@
       setStatus("Requesting camera stream...");
       let target = pickTargetVideo(before, profile, state);
       let opened = await openTrack(target ? target.deviceId : undefined, {
-        width: { ideal: 640 },
-        height: { ideal: 480 },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
         frameRate: { ideal: 30 }
       });
 
@@ -515,8 +518,8 @@
       if (targetAfter && targetAfter.deviceId !== opened.track.getSettings().deviceId) {
         stopStream(opened.stream);
         opened = await openTrack(targetAfter.deviceId, {
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
           frameRate: { ideal: 30 }
         });
       }

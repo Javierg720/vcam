@@ -16,13 +16,19 @@ use std::path::{Path, PathBuf};
 const FPN_MAGIC: &[u8; 8] = b"VCAMFPN1";
 
 pub struct SensorModel {
+    #[allow(dead_code)]
     pub width: u32,
+    #[allow(dead_code)]
     pub height: u32,
     pub spec: SensorSpec,
     /// Per-pixel PRNU multiplicative gain (~1.0 +/- prnu_sigma)
+    #[allow(dead_code)]
     pub prnu: Vec<f32>,
     /// Per-pixel DSNU additive offset + column ADC fixed bias
+    #[allow(dead_code)]
     pub dsnu: Vec<f32>,
+    /// Compact quantized FPN pairs `[prnu_q7, dsnu_q7]` for the <6ms fused GPU/SIMD hot path
+    pub fpn_q7: Vec<i8>,
     #[allow(dead_code)]
     pub fpn_path: PathBuf,
     pub last_iso: f32,
@@ -56,6 +62,15 @@ impl SensorModel {
             }
         };
 
+        // Pack persisted PRNU/DSNU into compact i8 pairs (4 MB at 1080p) for L3-friendly fused rendering
+        let mut fpn_q7 = Vec::with_capacity(prnu.len() * 2);
+        for (&g, &d) in prnu.iter().zip(dsnu.iter()) {
+            let pq = (((g - 1.0) / 0.08) * 127.0).round().clamp(-127.0, 127.0) as i8;
+            let dq = ((d / 0.05) * 127.0).round().clamp(-127.0, 127.0) as i8;
+            fpn_q7.push(pq);
+            fpn_q7.push(dq);
+        }
+
         // Live per-process entropy salt (OS RNG XOR monotonic clock) so two runs
         // of an identical source NEVER produce identical dynamic shot noise.
         let mut os_rng = rand::rngs::OsRng;
@@ -67,12 +82,26 @@ impl SensorModel {
             spec: profile.sensor.clone(),
             prnu,
             dsnu,
+            fpn_q7,
             fpn_path,
             last_iso: profile.sensor.iso_base,
             last_scene_luma: profile.sensor.luma_ref,
             frame_counter: 0,
             entropy_salt: salt,
         })
+    }
+
+    /// Updates simulated ISO telemetry from scene luma and returns a fresh per-frame entropy seed.
+    pub fn next_frame_seed(&mut self, scene_luma: f32, manual_iso_mult: f32) -> u64 {
+        self.last_scene_luma = scene_luma;
+        let luma_ratio = self.spec.luma_ref / scene_luma.max(0.035);
+        self.last_iso = (self.spec.iso_base * luma_ratio.powf(1.35) * manual_iso_mult)
+            .clamp(self.spec.iso_base, self.spec.iso_max);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.entropy_salt
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ monotonic_ns()
+            ^ self.frame_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9)
     }
 
     fn generate_fpn(seed: u64, w: u32, h: u32, spec: &SensorSpec) -> (Vec<f32>, Vec<f32>) {
@@ -152,6 +181,7 @@ impl SensorModel {
 
     /// Processes native RGB24 input into linear-ish `f32` sensor frame (`out_f32`, len = w*h*3):
     /// applies per-unit PRNU/DSNU, dynamic ISO-scaled shot & read noise, and black-level pedestal.
+    #[allow(dead_code)]
     pub fn process(&mut self, src_rgb: &[u8], manual_iso_mult: f32, out_f32: &mut Vec<f32>) {
         let n_pix = (self.width * self.height) as usize;
         if out_f32.len() != n_pix * 3 {
@@ -226,6 +256,7 @@ impl SensorModel {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -235,6 +266,7 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 /// Fast zero-transcendental approximate standard normal N(0, 1) via Bates/sum-of-4-uniforms.
+#[allow(dead_code)]
 #[inline]
 fn fast_approx_normal(state: &mut u64) -> f32 {
     let r = splitmix64(*state);

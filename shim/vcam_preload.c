@@ -94,6 +94,7 @@ static fn_realpath_t real_realpath = NULL;
 #define FD_TARGET  1
 #define FD_OTHER   2
 static _Atomic uint8_t tracked_fds[TRACKED_FD_MAX];
+static _Atomic uint8_t fd_changed_mode[TRACKED_FD_MAX];
 static _Atomic(struct vcam_shm *) g_shm = NULL;
 static _Atomic int g_internal_raw = -1; /* -1 = uninitialized, 0 = normal, 1 = bypass */
 
@@ -668,6 +669,11 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
                 errno = -rc;
                 return -1;
             }
+            if (fd >= 0 && fd < TRACKED_FD_MAX &&
+                shm->num_modes > 0 &&
+                (w != shm->modes[0].width || h != shm->modes[0].height)) {
+                atomic_store_explicit(&fd_changed_mode[fd], 1, memory_order_release);
+            }
         }
         int krc = real_ioctl(fd, req, f);
         if (krc == 0) {
@@ -726,6 +732,9 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
             ireq.op = VCAM_IPC_SET_FPS;
             ireq.fps = best_fps;
             send_ipc_request(shm, &ireq, &iresp);
+            if (fd >= 0 && fd < TRACKED_FD_MAX && best_fps != 30) {
+                atomic_store_explicit(&fd_changed_mode[fd], 1, memory_order_release);
+            }
         }
 
         memset(&sp->parm.capture, 0, sizeof(sp->parm.capture));
@@ -1215,10 +1224,37 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
 
 int close(int fd) {
     resolve_syms();
+    uint8_t restore = 0;
     if (fd >= 0 && fd < TRACKED_FD_MAX) {
+        restore = atomic_exchange_explicit(&fd_changed_mode[fd], 0, memory_order_acq_rel);
         atomic_store_explicit(&tracked_fds[fd], FD_UNKNOWN, memory_order_release);
     }
-    return real_close(fd);
+    int rc = real_close(fd);
+    if (restore && !is_bypassed()) {
+        struct vcam_shm *shm = get_shm();
+        if (shm && shm->num_modes > 0) {
+            uint32_t nat_w = shm->modes[0].width;
+            uint32_t nat_h = shm->modes[0].height;
+            uint32_t nat_fps = (shm->modes[0].num_fps > 0) ? shm->modes[0].fps[0] : 30;
+            uint32_t cur_w = __atomic_load_n(&shm->active_width, __ATOMIC_ACQUIRE);
+            uint32_t cur_h = __atomic_load_n(&shm->active_height, __ATOMIC_ACQUIRE);
+            uint32_t cur_fps = __atomic_load_n(&shm->active_fps, __ATOMIC_ACQUIRE);
+            if (cur_w != nat_w || cur_h != nat_h || cur_fps != nat_fps) {
+                struct vcam_ipc_req ireq;
+                struct vcam_ipc_resp iresp;
+                memset(&ireq, 0, sizeof(ireq));
+                memset(&iresp, 0, sizeof(iresp));
+                ireq.magic = VCAM_IPC_MAGIC;
+                ireq.op = VCAM_IPC_SWITCH_MODE;
+                ireq.pixfmt = (shm->num_formats > 0) ? shm->formats[0] : V4L2_PIX_FMT_MJPEG;
+                ireq.width = nat_w;
+                ireq.height = nat_h;
+                ireq.fps = nat_fps;
+                send_ipc_request(shm, &ireq, &iresp);
+            }
+        }
+    }
+    return rc;
 }
 
 int dup(int oldfd) {

@@ -1,15 +1,18 @@
 //! Stage 4: Temporal Model & Live V4L2 Control Application
-//! - Motion-proportional rolling-shutter scanline skew
-//! - Smoothed Ornstein-Uhlenbeck handheld micro-jitter walk
-//! - Auto-Exposure (AE), Auto-Focus (AF), and Auto-White-Balance (AWB) state machines
-//!   that visibly hunt on scene/illuminant changes and settle afterwards
-//! - Live V4L2 control mapping (every control drives a visible pipeline parameter)
+//! - Smooth non-periodic quintic 1D noise (zero sine/cosine periodicity)
+//! - Continuous 3D projective drift: ±2° rotation, ±6px translation, and 4 independent
+//!   corner perspective shifts (8-20s full cycles) solved to an exact 3x3 homography
+//! - Non-periodic luminance drift: 3-7s smooth wobble (2-4 levels) + slow random walk
+//! - Continuous focus breathing + occasional refocus event every 6-12s
+//! - Occasional diagonal specular sheen sweep every 10-15s
+//! - Default "manual" exposure/WB/focus modes with internal deliberate micro-variation,
+//!   while preserving full closed-loop "continuous" 3A hunting when requested
+//! - Per-frame randomized Gaussian sensor grain sigma in [2.0, 5.0] + 40% chroma noise
 
 use crate::pipeline::optics::OpticsParams;
 use crate::profile::{DeviceProfile, TemporalSpec};
 use crate::shm::ShmHandle;
 use rand::RngCore;
-use rayon::prelude::*;
 
 pub const CID_BRIGHTNESS: u32 = 0x0098_0900;
 pub const CID_CONTRAST: u32 = 0x0098_0901;
@@ -58,7 +61,7 @@ pub struct ControlValues {
     pub power_line_freq: i32,
     pub wb_auto: bool,
     pub wb_temp: i32,
-    pub exposure_auto: i32, // 1 = Manual, 3 = Aperture Priority
+    pub exposure_auto: i32, // 1 = Manual, 3 = Aperture Priority (continuous)
     pub exposure_abs: i32,
     pub exposure_abs_def: i32,
     pub exposure_dyn_fps: bool,
@@ -86,14 +89,14 @@ impl ControlValues {
         let (ga_d, _, ga_mx) = get("gain", 64, 0, 255);
         let (bl_d, _, _) = get("backlight_compensation", 0, 0, 1);
         let (pl_d, _, _) = get("power_line_frequency", 2, 0, 2);
-        let (wba_d, _, _) = get("white_balance_automatic", 1, 0, 1);
+        let (wba_d, _, _) = get("white_balance_automatic", 0, 0, 1);
         let (wbt_d, _, _) = get("white_balance_temperature", 4000, 2000, 6500);
-        let (ea_d, _, _) = get("auto_exposure", 3, 0, 3);
+        let (ea_d, _, _) = get("auto_exposure", 1, 0, 3);
         let (ex_d, _, _) = get("exposure_time_absolute", 250, 3, 2047);
         let (ed_d, _, _) = get("exposure_dynamic_framerate", 1, 0, 1);
         let (pn_d, _, pn_mx) = get("pan_absolute", 0, -36000, 36000);
         let (tl_d, _, tl_mx) = get("tilt_absolute", 0, -36000, 36000);
-        let (fa_d, _, _) = get("focus_automatic_continuous", 1, 0, 1);
+        let (fa_d, _, _) = get("focus_automatic_continuous", 0, 0, 1);
         let (fc_d, _, _) = get("focus_absolute", 60, 0, 250);
         let (zm_d, _, _) = get("zoom_absolute", 100, 100, 500);
 
@@ -152,8 +155,55 @@ impl ControlValues {
     }
 }
 
+/// Non-periodic C2-smooth 1D value/gradient noise (quintic fade `6t^5 - 15t^4 + 10t^3`,
+/// zero sine/cosine periodicity).
+struct SmoothNoise1D {
+    seed: u64,
+}
+
+impl SmoothNoise1D {
+    fn new(seed: u64) -> Self {
+        Self { seed }
+    }
+
+    #[inline]
+    fn hash_unit(&self, lattice: i64, channel: u64) -> f32 {
+        let mut h = (lattice as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ channel.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ self.seed;
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        ((h >> 40) as f32) * (2.0 / 16_777_215.0) - 1.0
+    }
+
+    /// Evaluates smooth non-periodic noise in `[-1.0, +1.0]` whose typical full-cycle
+    /// excursion period is `cycle_sec` (half-cycle per lattice span).
+    #[inline]
+    fn sample(&self, t_sec: f64, cycle_sec: f64, channel: u64) -> f32 {
+        let half_cycle = (cycle_sec * 0.5).max(0.2);
+        let x = t_sec / half_cycle;
+        let i0 = x.floor() as i64;
+        let f = (x - i0 as f64) as f32;
+        let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+        let v0 = self.hash_unit(i0, channel);
+        let v1 = self.hash_unit(i0 + 1, channel);
+        v0 + (v1 - v0) * u
+    }
+
+    /// Two-octave incommensurate smooth noise in `[-1.0, +1.0]`.
+    #[inline]
+    fn sample_fbm2(&self, t_sec: f64, cycle_sec: f64, channel: u64) -> f32 {
+        let o1 = self.sample(t_sec, cycle_sec, channel);
+        let o2 = self.sample(t_sec, cycle_sec * 0.618_033_988_7, channel.wrapping_add(97));
+        (0.72 * o1 + 0.28 * o2).clamp(-1.0, 1.0)
+    }
+}
+
 pub struct TemporalModel {
     pub spec: TemporalSpec,
+    pub overscan_margin: f32,
     pub ctrls: ControlValues,
 
     // Smoothed handheld micro-jitter (2D damped Ornstein-Uhlenbeck walk)
@@ -162,6 +212,7 @@ pub struct TemporalModel {
     jitter_vx: f32,
     jitter_vy: f32,
     rng_state: u64,
+    noise: SmoothNoise1D,
 
     // Scene motion estimation via 1D downsampled luma projections
     prev_proj_x: Vec<f32>,
@@ -172,25 +223,25 @@ pub struct TemporalModel {
     pub rs_dy: Vec<f32>,
 
     // Scene-change tracking
-    prev_luma: f32,
+    pub prev_luma: f32,
     prev_rg: f32,
     prev_bg: f32,
     initialized: bool,
 
-    // AE state machine
+    // AE state machine (active when exposureMode == "continuous")
     pub ae_phase: HuntPhase,
     pub ae_gain: f32,
     ae_velocity: f32,
     ae_target_gain: f32,
     ae_hunt_frames: u32,
 
-    // AF state machine (contrast-detection hill-climbing sweep)
+    // AF state machine (active when focusMode == "continuous")
     pub af_phase: HuntPhase,
     pub af_pos: f32,
     af_hunt_step: u32,
     af_waypoints: [f32; 5],
 
-    // AWB state machine
+    // AWB state machine (active when whiteBalanceMode == "continuous")
     pub awb_phase: HuntPhase,
     pub awb_r: f32,
     pub awb_b: f32,
@@ -199,22 +250,49 @@ pub struct TemporalModel {
     awb_target_r: f32,
     awb_target_b: f32,
 
-    // Wall clock for mains flicker phase
-    elapsed_sec: f32,
+    // Requirement 4: Slow luminance random walk layered on top of 3-7s smooth wobble
+    luma_walk: f32,
+
+    // Requirement 6: Occasional refocus pulse every 6-12s (brief defocus then settle)
+    refocus_countdown_sec: f32,
+    refocus_elapsed_sec: f32,
+    refocus_duration_sec: f32,
+    refocus_peak_units: f32,
+    refocus_active: bool,
+
+    // Requirement 8: Occasional specular sheen sweep every 10-15s
+    sheen_countdown_sec: f32,
+    sheen_elapsed_sec: f32,
+    sheen_duration_sec: f32,
+    sheen_angle_rad: f32,
+    sheen_active: bool,
+
+    // Track last grain sigma for stats/tests
+    pub last_grain_sigma: f32,
+
+    // Monotonic elapsed time (f64 for smooth drift with zero precision loss)
+    elapsed_sec: f64,
 }
 
 impl TemporalModel {
     pub fn new(profile: &DeviceProfile) -> Self {
         let mut os_rng = rand::rngs::OsRng;
+        let seed = os_rng.next_u64() ^ 0x517C_C1B7_2722_0A95;
+        let mut rng_state = seed ^ 0x9E37_79B9_7F4A_7C15;
         let opt_focus = profile.temporal.af_optimal_focus as f32;
+        let init_refocus = 6.0 + next_unit(&mut rng_state) * 6.0;
+        let init_sheen = 5.5 + next_unit(&mut rng_state) * 5.0;
+
         Self {
             spec: profile.temporal.clone(),
+            overscan_margin: profile.optics.overscan_margin,
             ctrls: ControlValues::from_profile(profile),
             jitter_x: 0.0,
             jitter_y: 0.0,
             jitter_vx: 0.0,
             jitter_vy: 0.0,
-            rng_state: os_rng.next_u64() ^ 0x517C_C1B7_2722_0A95,
+            rng_state,
+            noise: SmoothNoise1D::new(seed),
             prev_proj_x: vec![0.0; 64],
             prev_proj_y: vec![0.0; 36],
             prev_pan_norm: 0.0,
@@ -225,80 +303,74 @@ impl TemporalModel {
             prev_rg: 1.0,
             prev_bg: 1.0,
             initialized: false,
-            ae_phase: HuntPhase::Hunting,
-            ae_gain: 0.85,
+            ae_phase: HuntPhase::Settled,
+            ae_gain: 1.0,
             ae_velocity: 0.0,
             ae_target_gain: 1.0,
             ae_hunt_frames: 0,
-            af_phase: if profile.temporal.af_hunt_amplitude > 0.0 {
-                HuntPhase::Hunting
-            } else {
-                HuntPhase::Settled
-            },
-            af_pos: opt_focus + profile.temporal.af_hunt_amplitude * 0.5,
+            af_phase: HuntPhase::Settled,
+            af_pos: opt_focus,
             af_hunt_step: 0,
-            af_waypoints: [
-                opt_focus + profile.temporal.af_hunt_amplitude,
-                opt_focus - profile.temporal.af_hunt_amplitude * 0.45,
-                opt_focus + profile.temporal.af_hunt_amplitude * 0.16,
-                opt_focus - profile.temporal.af_hunt_amplitude * 0.05,
-                opt_focus,
-            ],
-            awb_phase: HuntPhase::Hunting,
-            awb_r: 1.06,
-            awb_b: 0.94,
+            af_waypoints: [opt_focus; 5],
+            awb_phase: HuntPhase::Settled,
+            awb_r: 1.0,
+            awb_b: 1.0,
             awb_vr: 0.0,
             awb_vb: 0.0,
             awb_target_r: 1.0,
             awb_target_b: 1.0,
+            luma_walk: 0.0,
+            refocus_countdown_sec: init_refocus,
+            refocus_elapsed_sec: 0.0,
+            refocus_duration_sec: 0.65,
+            refocus_peak_units: 34.0,
+            refocus_active: false,
+            sheen_countdown_sec: init_sheen,
+            sheen_elapsed_sec: 0.0,
+            sheen_duration_sec: 1.35,
+            sheen_angle_rad: 0.52,
+            sheen_active: false,
+            last_grain_sigma: 3.5,
             elapsed_sec: 0.0,
         }
     }
 
     pub fn notify_source_changed(&mut self) {
-        // Re-trigger 3A adaptation cleanly on the newly loaded image/video source
         self.initialized = false;
     }
 
     pub fn manual_iso_multiplier(&self) -> f32 {
         let gain_ratio = (self.ctrls.gain as f32 / self.ctrls.gain_def as f32).clamp(0.25, 4.0);
         if self.ctrls.exposure_auto == 1 {
-            // Manual exposure: manual gain directly drives simulated ISO & noise
             gain_ratio
         } else {
-            // Auto exposure: gain trim + AE gain modulate ISO
             (self.ae_gain * (0.7 + 0.3 * gain_ratio)).clamp(0.5, 4.0)
         }
     }
 
-    pub fn low_light_fps_scale(&self) -> f32 {
-        if self.ctrls.exposure_dyn_fps && self.prev_luma < 0.08 {
-            0.75
-        } else {
-            1.0
-        }
-    }
-
-    /// Updates motion estimation, handheld micro-jitter, rolling-shutter scanline table,
-    /// and AE/AF/AWB state machines; returns optical parameters for Stage 3.
+    /// Updates motion estimation, 3D projective parallax homography, luminance drift,
+    /// focus breathing & 6-12s refocus events, 10-15s specular sheen sweep, 3A state
+    /// machines (for continuous mode), and per-frame randomized grain sigma.
     pub fn step(
         &mut self,
         src_rgb: &[u8],
         src_w: u32,
         src_h: u32,
+        out_w: u32,
         out_h: u32,
         dt: f32,
         shm: Option<&ShmHandle>,
     ) -> OpticsParams {
         let dt = dt.clamp(0.005, 0.15);
-        self.elapsed_sec += dt;
+        self.elapsed_sec += dt as f64;
+        let t = self.elapsed_sec;
 
-        // 1. Sync live controls from SHM
+        // 1. Sync live V4L2 controls from SHM
         if let Some(s) = shm {
             self.ctrls.sync_from_shm(s);
         }
 
-        // 2. Measure downsampled scene statistics (64x36 grid)
+        // 2. Measure downsampled scene statistics (64x36 grid, < 0.03 ms)
         let (mean_luma, rg, bg, proj_x, proj_y) = measure_scene(src_rgb, src_w, src_h);
         let (vx_scene, vy_scene) = if self.initialized {
             (
@@ -311,7 +383,7 @@ impl TemporalModel {
         self.prev_proj_x = proj_x;
         self.prev_proj_y = proj_y;
 
-        // 3. Detect scene/illuminant changes to trigger AE/AF/AWB hunting
+        // 3. Detect scene/illuminant changes to trigger continuous 3A hunting
         if !self.initialized {
             self.initialized = true;
             self.prev_luma = mean_luma;
@@ -321,21 +393,21 @@ impl TemporalModel {
         } else {
             let dl = (mean_luma - self.prev_luma).abs();
             let dc = (rg - self.prev_rg).abs().max((bg - self.prev_bg).abs());
-            if dl > self.spec.scene_change_luma_thresh || dc > self.spec.scene_change_chroma_thresh {
+            if dl > self.spec.scene_change_luma_thresh || dc > self.spec.scene_change_chroma_thresh
+            {
                 self.trigger_hunt(mean_luma, rg, bg);
             }
-            // Slow exponential baseline update
             self.prev_luma += (mean_luma - self.prev_luma) * 0.25;
             self.prev_rg += (rg - self.prev_rg) * 0.25;
             self.prev_bg += (bg - self.prev_bg) * 0.25;
         }
 
-        // 4. Advance AE, AF, AWB state machines
+        // 4. Advance closed-loop 3A state machines (active when client selects "continuous")
         self.step_ae(mean_luma, dt);
         self.step_af(dt);
         self.step_awb(rg, bg, dt);
 
-        // Update readback controls in SHM only when auto-mode owns them (so manual overrides stick!)
+        // Update SHM readback ONLY when continuous mode owns each control
         if let Some(s) = shm {
             if self.ctrls.exposure_auto == 3 {
                 let est_exp = (self.ctrls.exposure_abs_def as f32 * self.ae_gain).round() as i32;
@@ -346,8 +418,9 @@ impl TemporalModel {
                 s.write_ctrl_readback(CID_FOCUS_ABS, stepped);
             }
             if self.ctrls.wb_auto {
-                let est_k = (self.spec.awb_ref_temp_k * (self.awb_r / self.awb_b.max(0.2)).powf(0.65))
-                    .round() as i32;
+                let est_k = (self.spec.awb_ref_temp_k
+                    * (self.awb_r / self.awb_b.max(0.2)).powf(0.65))
+                .round() as i32;
                 let snapped_k = (est_k / 10) * 10;
                 s.write_ctrl_readback(CID_WB_TEMP, snapped_k);
             }
@@ -357,23 +430,28 @@ impl TemporalModel {
         let nx = next_normal(&mut self.rng_state);
         let ny = next_normal(&mut self.rng_state);
         let sdt = dt.sqrt();
-        let ax = -self.spec.jitter_stiffness * self.jitter_x - self.spec.jitter_damping * self.jitter_vx;
-        let ay = -self.spec.jitter_stiffness * self.jitter_y - self.spec.jitter_damping * self.jitter_vy;
+        let ax = -self.spec.jitter_stiffness * self.jitter_x
+            - self.spec.jitter_damping * self.jitter_vx;
+        let ay = -self.spec.jitter_stiffness * self.jitter_y
+            - self.spec.jitter_damping * self.jitter_vy;
         self.jitter_vx += ax * dt + self.spec.jitter_sigma * sdt * nx;
         self.jitter_vy += ay * dt + self.spec.jitter_sigma * sdt * ny;
-        self.jitter_x = (self.jitter_x + self.jitter_vx * dt).clamp(-4.0, 4.0);
-        self.jitter_y = (self.jitter_y + self.jitter_vy * dt).clamp(-4.0, 4.0);
+        self.jitter_x = (self.jitter_x + self.jitter_vx * dt).clamp(-2.5, 2.5);
+        self.jitter_y = (self.jitter_y + self.jitter_vy * dt).clamp(-2.5, 2.5);
 
-        // 6. Compute per-scanline rolling-shutter skew proportional to total motion
+        // 6. Per-scanline rolling-shutter skew
         let pan_norm = (self.ctrls.pan_abs as f32 / self.ctrls.pan_max as f32).clamp(-1.0, 1.0);
-        let tilt_norm = (self.ctrls.tilt_abs as f32 / self.ctrls.tilt_max as f32).clamp(-1.0, 1.0);
+        let tilt_norm =
+            (self.ctrls.tilt_abs as f32 / self.ctrls.tilt_max as f32).clamp(-1.0, 1.0);
         let pan_vel_px = (pan_norm - self.prev_pan_norm) * (src_w as f32 * 0.08);
         let tilt_vel_px = (tilt_norm - self.prev_tilt_norm) * (src_h as f32 * 0.08);
         self.prev_pan_norm = pan_norm;
         self.prev_tilt_norm = tilt_norm;
 
-        let total_vx = (vx_scene + self.jitter_vx * dt + pan_vel_px) * self.spec.rolling_shutter_gain;
-        let total_vy = (vy_scene + self.jitter_vy * dt + tilt_vel_px) * self.spec.rolling_shutter_gain;
+        let total_vx =
+            (vx_scene + self.jitter_vx * dt + pan_vel_px) * self.spec.rolling_shutter_gain;
+        let total_vy =
+            (vy_scene + self.jitter_vy * dt + tilt_vel_px) * self.spec.rolling_shutter_gain;
         let readout = self.spec.rolling_shutter_readout;
 
         if self.rs_dx.len() != out_h as usize {
@@ -383,47 +461,275 @@ impl TemporalModel {
         let inv_h = 1.0 / (out_h.max(1) as f32);
         for y in 0..out_h as usize {
             let row_phase = (y as f32 * inv_h) - 0.5;
-            self.rs_dx[y] = (-total_vx * readout * row_phase).clamp(-18.0, 18.0);
-            self.rs_dy[y] = (-total_vy * readout * row_phase).clamp(-14.0, 14.0);
+            self.rs_dx[y] = (-total_vx * readout * row_phase).clamp(-14.0, 14.0);
+            self.rs_dy[y] = (-total_vy * readout * row_phase).clamp(-10.0, 10.0);
         }
 
-        // 7. Compute focus blur & sharpness params for Stage 3
-        let active_focus = if self.ctrls.focus_auto {
+        // 7. Requirement 5: Continuous 3D geometry / parallax homography (smooth noise, 8-20s cycles)
+        //    - Rotation: ±2.0 deg
+        //    - Translation: ±6.0 px (plus micro-jitter)
+        //    - Independent perspective shift on all 4 corners (non-affine 3D keystone/foreshortening)
+        let zoom = (self.ctrls.zoom_abs as f32 / 100.0).clamp(1.0, 5.0);
+        let h_mat = self.compute_3d_homography(t, out_w, out_h, zoom, pan_norm, tilt_norm);
+
+        // 8. Requirement 6: Focus breathing + occasional refocus event every 6-12s
+        let focus_breath = self.noise.sample_fbm2(t, 7.6, 501) * 9.0; // continuous subtle breathing
+        let refocus_offset = self.step_refocus_event(dt);
+        let base_focus = if self.ctrls.focus_auto {
             self.af_pos
         } else {
             self.ctrls.focus_abs as f32
         };
-        let focus_err = (active_focus - self.spec.af_optimal_focus as f32).abs();
+        let effective_focus = (base_focus + focus_breath + refocus_offset).clamp(0.0, 250.0);
+        let focus_err = (effective_focus - self.spec.af_optimal_focus as f32).abs();
         let af_blur_weight = (focus_err / 90.0).clamp(0.0, 0.96);
         let af_blur_radius = (2 + (focus_err / 20.0).round() as usize).clamp(2, 10);
 
-        let sharp_norm =
-            (self.ctrls.sharpness - self.ctrls.sharpness_def) as f32 / (self.ctrls.sharpness_range as f32 * 0.5);
+        let sharp_norm = (self.ctrls.sharpness - self.ctrls.sharpness_def) as f32
+            / (self.ctrls.sharpness_range as f32 * 0.5);
         let sharpness_gain = (sharp_norm * 0.95).clamp(-0.65, 1.15);
 
+        // 9. Requirement 4: Non-periodic luminance drift (3-7s wobble, 2-4 levels + slow random walk)
+        let n_walk = next_normal(&mut self.rng_state);
+        self.luma_walk += (-self.luma_walk / 11.0) * dt + 0.55 * sdt * n_walk;
+        self.luma_walk = self.luma_walk.clamp(-1.8, 1.8);
+        let wobble_levels = 2.1 * self.noise.sample(t, 4.37, 601)
+            + 1.3 * self.noise.sample(t, 6.13, 602); // non-integer 3-7s cycles, ~2-4 levels
+        let drift_levels = (wobble_levels + self.luma_walk).clamp(-4.2, 4.2);
+        // Convert level shift (~2-4 / 255) into gentle multiplicative exposure gain wobble
+        let drift_gain = (1.0 + drift_levels / 128.0).clamp(0.95, 1.05);
+
+        // 10. Requirement 7: Exposure & White Balance (manual default + deliberate internal variation;
+        //     continuous mode still works cleanly when requested)
+        let gain_mult =
+            0.65 + 0.70 * (self.ctrls.gain as f32 / self.ctrls.gain_def as f32).clamp(0.1, 3.0);
+        let blc_mult = if self.ctrls.backlight_comp > 0 { 1.28 } else { 1.0 };
+        let exp_mult = if self.ctrls.exposure_auto == 1 {
+            let ratio =
+                (self.ctrls.exposure_abs as f32 / self.ctrls.exposure_abs_def as f32).clamp(0.05, 8.0);
+            ratio.powf(0.58) * gain_mult * blc_mult * drift_gain
+        } else {
+            self.ae_gain * (0.85 + 0.15 * gain_mult) * drift_gain
+        };
+
+        let (wb_r, wb_g, wb_b) = if self.ctrls.wb_auto {
+            (self.awb_r, 1.0f32, self.awb_b)
+        } else {
+            // Subtle non-periodic illuminant warmth breathing (±55K over 13.7s) in manual mode
+            let wb_drift_k = self.noise.sample_fbm2(t, 13.7, 701) * 55.0;
+            kelvin_to_wb_gains(
+                (self.ctrls.wb_temp as f32 + wb_drift_k).clamp(2000.0, 6500.0),
+                self.spec.awb_ref_temp_k,
+            )
+        };
+
+        let bright_off = ((self.ctrls.brightness - self.ctrls.brightness_def) as f32
+            / (self.ctrls.brightness_range as f32 * 0.5))
+            * 0.36;
+        let contrast_exp = (self.ctrls.contrast - self.ctrls.contrast_def) as f32
+            / (self.ctrls.contrast_range as f32 * 0.35);
+        let contrast_mult = 2.0f32.powf(contrast_exp.clamp(-1.8, 1.8));
+        let sat_mult = (self.ctrls.saturation as f32 / self.ctrls.saturation_def.max(1) as f32)
+            .clamp(0.0, 2.5);
+
+        // Power line frequency: 2 = 60Hz clean (default, zero periodic flicker);
+        // 0 or 1 still affect pixels when explicitly selected by a V4L2 control probe.
+        let (flicker_amp, flicker_cycles, flicker_phase) = match self.ctrls.power_line_freq {
+            0 => (0.045f32, 2.4f32, (t * 18.0) as f32),
+            1 => (0.022f32, 1.6f32, (t * 10.0) as f32),
+            _ => (0.0f32, 1.0f32, 0.0f32),
+        };
+
+        // 11. Requirement 8: Specular sheen sweep roughly once every 10-15s
+        let (sheen_active, sheen_cos, sheen_sin, sheen_pos, sheen_inv_w, sheen_amp) =
+            self.step_specular_sheen(dt);
+
+        // 12. Requirement 3: Per-frame randomized Gaussian luma grain sigma in [2.0, 5.0]
+        //     plus chroma noise at ~40% of that strength.
+        //     Mix a fresh per-frame random draw with a non-periodic slow envelope so sigma
+        //     visibly varies every frame while staying strictly inside [2.0, 5.0].
+        let u_frame = next_unit(&mut self.rng_state);
+        let env = 0.5 + 0.5 * self.noise.sample(t, 5.1, 801);
+        let grain_sigma_luma = (2.15 + 2.35 * u_frame + 0.50 * env).clamp(2.0, 5.0);
+        let grain_sigma_chroma = grain_sigma_luma * 0.40;
+        self.last_grain_sigma = grain_sigma_luma;
+
         OpticsParams {
-            zoom: (self.ctrls.zoom_abs as f32 / 100.0).clamp(1.0, 5.0),
+            zoom,
             pan_norm,
             tilt_norm,
             jitter_x_px: self.jitter_x,
             jitter_y_px: self.jitter_y,
+            h_mat,
             af_blur_weight,
             af_blur_radius,
             sharpness_gain,
+            sheen_active,
+            sheen_cos,
+            sheen_sin,
+            sheen_pos,
+            sheen_inv_w,
+            sheen_amp,
+            gain_r: exp_mult * wb_r,
+            gain_g: exp_mult * wb_g,
+            gain_b: exp_mult * wb_b,
+            flicker_amp,
+            flicker_cycles,
+            flicker_phase,
+            contrast_mult,
+            bright_off,
+            sat_mult,
+            grain_sigma_luma,
+            grain_sigma_chroma,
         }
+    }
+
+    fn compute_3d_homography(
+        &self,
+        t: f64,
+        out_w: u32,
+        out_h: u32,
+        zoom: f32,
+        pan_norm: f32,
+        tilt_norm: f32,
+    ) -> [f32; 9] {
+        let ow = out_w.max(1) as f32;
+        let oh = out_h.max(1) as f32;
+        let aspect = ow / oh;
+
+        // Overscan keeps every warped corner safely inside the >=2080x1170 source canvas
+        let effective_overscan = self.overscan_margin.max(0.085).clamp(0.05, 0.25);
+        let base_crop = (1.0 - effective_overscan) / zoom;
+        let max_ptz_shift = (1.0 - base_crop).max(0.04);
+        let ptz_x = pan_norm.clamp(-1.0, 1.0) * max_ptz_shift;
+        let ptz_y = tilt_norm.clamp(-1.0, 1.0) * max_ptz_shift;
+
+        // Smooth non-periodic 3D drift (cycles strictly in 8-20s, zero sine!)
+        let rot_deg = 2.0 * self.noise.sample_fbm2(t, 13.7, 101);
+        let theta = rot_deg.to_radians();
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+
+        let tx_px = 6.0 * self.noise.sample_fbm2(t, 11.3, 102) + self.jitter_x;
+        let ty_px = 6.0 * self.noise.sample_fbm2(t, 15.9, 103) + self.jitter_y;
+        // Convert pixel translation into [-1, +1] normalized coordinates (2.0 / width)
+        let tx_norm = (tx_px * 2.0) / ow;
+        let ty_norm = (ty_px * 2.0) / oh;
+
+        // Independent perspective shift on each of the 4 corners (cycles 9.4s..19.1s)
+        let corner_cycles_x = [9.4, 16.7, 12.1, 18.4];
+        let corner_cycles_y = [10.7, 14.3, 17.6, 19.1];
+        let corner_amp_x = (11.0 * 2.0) / ow; // ±11px independent horizontal corner perspective
+        let corner_amp_y = (8.0 * 2.0) / oh;  // ±8px independent vertical corner perspective
+
+        let out_corners: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut src_corners = [(0.0f32, 0.0f32); 4];
+
+        for i in 0..4 {
+            let (ox, oy) = out_corners[i];
+            // Aspect-correct 2D rotation inside the camera image plane
+            let ax = ox * aspect;
+            let ay = oy;
+            let rx = (ax * cos_t - ay * sin_t) / aspect;
+            let ry = ax * sin_t + ay * cos_t;
+
+            // Independent per-corner perspective shift (genuine non-affine 3D keystone/parallax)
+            let cx_shift = corner_amp_x
+                * self
+                    .noise
+                    .sample_fbm2(t, corner_cycles_x[i], 200 + (i as u64) * 7);
+            let cy_shift = corner_amp_y
+                * self
+                    .noise
+                    .sample_fbm2(t, corner_cycles_y[i], 300 + (i as u64) * 11);
+
+            let sx = (rx * base_crop + ptz_x + tx_norm + cx_shift).clamp(-0.996, 0.996);
+            let sy = (ry * base_crop + ptz_y + ty_norm + cy_shift).clamp(-0.996, 0.996);
+            src_corners[i] = (sx, sy);
+        }
+
+        solve_homography_4pt(&out_corners, &src_corners)
+    }
+
+    fn step_refocus_event(&mut self, dt: f32) -> f32 {
+        if self.refocus_active {
+            self.refocus_elapsed_sec += dt;
+            let p = self.refocus_elapsed_sec / self.refocus_duration_sec.max(0.2);
+            if p >= 1.0 {
+                self.refocus_active = false;
+                self.refocus_elapsed_sec = 0.0;
+                self.refocus_countdown_sec = 6.0 + next_unit(&mut self.rng_state) * 6.0;
+                return 0.0;
+            }
+            // Brief defocus bump followed by damped opposite micro-check then smooth settle
+            let env = (1.0 - p) * (1.0 - p);
+            let wave = if p < 0.55 {
+                let q = p / 0.55;
+                4.0 * q * (1.0 - q)
+            } else {
+                let q = (p - 0.55) / 0.45;
+                -0.28 * 4.0 * q * (1.0 - q)
+            };
+            return self.refocus_peak_units * wave * (0.55 + 0.45 * env);
+        }
+
+        self.refocus_countdown_sec -= dt;
+        if self.refocus_countdown_sec <= 0.0 {
+            self.refocus_active = true;
+            self.refocus_elapsed_sec = 0.0;
+            self.refocus_duration_sec = 0.52 + next_unit(&mut self.rng_state) * 0.28;
+            self.refocus_peak_units = 28.0 + next_unit(&mut self.rng_state) * 18.0;
+        }
+        0.0
+    }
+
+    fn step_specular_sheen(&mut self, dt: f32) -> (bool, f32, f32, f32, f32, f32) {
+        if self.sheen_active {
+            self.sheen_elapsed_sec += dt;
+            let p = self.sheen_elapsed_sec / self.sheen_duration_sec.max(0.5);
+            if p >= 1.0 {
+                self.sheen_active = false;
+                self.sheen_elapsed_sec = 0.0;
+                self.sheen_countdown_sec = 10.0 + next_unit(&mut self.rng_state) * 5.0;
+                return (false, 1.0, 0.0, 0.0, 3.8, 0.0);
+            }
+            // Quintic ease across [-1.35 .. +1.35]
+            let ease = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
+            let pos = -1.35 + 2.70 * ease;
+            // Smooth fade-in and fade-out at sweep endpoints
+            let amp = 0.020 * (4.0 * p * (1.0 - p)).sqrt();
+            return (
+                true,
+                self.sheen_angle_rad.cos(),
+                self.sheen_angle_rad.sin(),
+                pos,
+                3.8,
+                amp,
+            );
+        }
+
+        self.sheen_countdown_sec -= dt;
+        if self.sheen_countdown_sec <= 0.0 {
+            self.sheen_active = true;
+            self.sheen_elapsed_sec = 0.0;
+            self.sheen_duration_sec = 1.15 + next_unit(&mut self.rng_state) * 0.45;
+            self.sheen_angle_rad = 0.42 + next_unit(&mut self.rng_state) * 0.28;
+        }
+        (false, 1.0, 0.0, 0.0, 3.8, 0.0)
     }
 
     fn trigger_hunt(&mut self, mean_luma: f32, rg: f32, bg: f32) {
         let blc_boost = if self.ctrls.backlight_comp > 0 { 1.32 } else { 1.0 };
         self.ae_target_gain =
             ((self.spec.ae_target_luma * blc_boost) / mean_luma.max(0.06)).clamp(0.35, 3.2);
-        self.ae_phase = HuntPhase::Hunting;
-        self.ae_hunt_frames = 0;
-        // Inject realistic initial overshoot impulse
-        let dir = if self.ae_target_gain >= self.ae_gain { 1.0 } else { -1.0 };
-        self.ae_velocity += dir * self.spec.ae_overshoot * 3.5;
+        if self.ctrls.exposure_auto == 3 {
+            self.ae_phase = HuntPhase::Hunting;
+            self.ae_hunt_frames = 0;
+            let dir = if self.ae_target_gain >= self.ae_gain { 1.0 } else { -1.0 };
+            self.ae_velocity += dir * self.spec.ae_overshoot * 3.5;
+        }
 
-        if self.spec.af_hunt_amplitude > 0.0 {
+        if self.ctrls.focus_auto && self.spec.af_hunt_amplitude > 0.0 {
             let opt = self.spec.af_optimal_focus as f32;
             let amp = self.spec.af_hunt_amplitude;
             self.af_waypoints = [
@@ -437,12 +743,13 @@ impl TemporalModel {
             self.af_hunt_step = 0;
         }
 
-        // Gray-world illuminant correction target
         self.awb_target_r = (1.0 / rg.max(0.45)).clamp(0.68, 1.48);
         self.awb_target_b = (1.0 / bg.max(0.45)).clamp(0.68, 1.48);
-        self.awb_phase = HuntPhase::Hunting;
-        self.awb_vr += (self.awb_target_r - self.awb_r) * 2.2;
-        self.awb_vb += (self.awb_target_b - self.awb_b) * 2.2;
+        if self.ctrls.wb_auto {
+            self.awb_phase = HuntPhase::Hunting;
+            self.awb_vr += (self.awb_target_r - self.awb_r) * 2.2;
+            self.awb_vb += (self.awb_target_b - self.awb_b) * 2.2;
+        }
     }
 
     fn step_ae(&mut self, mean_luma: f32, dt: f32) {
@@ -454,7 +761,6 @@ impl TemporalModel {
             self.ae_phase = HuntPhase::Settled;
             return;
         }
-        // Underdamped 2nd-order controller: visibly overshoots then settles smoothly
         let err = self.ae_target_gain - self.ae_gain;
         let kp = 26.0;
         let kd = 6.2;
@@ -507,123 +813,72 @@ impl TemporalModel {
         self.awb_r = (self.awb_r + self.awb_vr * dt).clamp(0.60, 1.55);
         self.awb_b = (self.awb_b + self.awb_vb * dt).clamp(0.60, 1.55);
 
-        if er.abs() < 0.01 && eb.abs() < 0.01 && self.awb_vr.abs() < 0.03 && self.awb_vb.abs() < 0.03 {
+        if er.abs() < 0.01 && eb.abs() < 0.01 && self.awb_vr.abs() < 0.03 && self.awb_vb.abs() < 0.03
+        {
             self.awb_phase = HuntPhase::Settled;
         } else if er.abs() < 0.04 && eb.abs() < 0.04 {
             self.awb_phase = HuntPhase::Settling;
         }
     }
-
-    /// Applies exposure, white balance, power-line flicker, brightness, contrast,
-    /// and saturation to `opt_f32` (`out_w x out_h`), outputting `u8` RGB24 (`out_rgb`).
-    pub fn apply_isp_to_rgb24(
-        &self,
-        opt_f32: &[f32],
-        out_w: u32,
-        out_h: u32,
-        out_rgb: &mut Vec<u8>,
-    ) {
-        let w = out_w as usize;
-        let h = out_h as usize;
-        let needed = w * h * 3;
-        if out_rgb.len() != needed {
-            out_rgb.resize(needed, 0);
-        }
-
-        // Exposure multiplier
-        let gain_mult = 0.65 + 0.70 * (self.ctrls.gain as f32 / self.ctrls.gain_def as f32).clamp(0.1, 3.0);
-        let blc_mult = if self.ctrls.backlight_comp > 0 { 1.28 } else { 1.0 };
-        let exp_mult = if self.ctrls.exposure_auto == 1 {
-            let ratio = (self.ctrls.exposure_abs as f32 / self.ctrls.exposure_abs_def as f32).clamp(0.05, 8.0);
-            ratio.powf(0.58) * gain_mult * blc_mult
-        } else {
-            self.ae_gain * (0.85 + 0.15 * gain_mult)
-        };
-
-        // White balance channel gains
-        let (wb_r, wb_g, wb_b) = if self.ctrls.wb_auto {
-            (self.awb_r, 1.0f32, self.awb_b)
-        } else {
-            kelvin_to_wb_gains(self.ctrls.wb_temp as f32, self.spec.awb_ref_temp_k)
-        };
-
-        // Brightness, contrast, saturation
-        let bright_off = ((self.ctrls.brightness - self.ctrls.brightness_def) as f32
-            / (self.ctrls.brightness_range as f32 * 0.5))
-            * 0.36;
-        let contrast_exp = (self.ctrls.contrast - self.ctrls.contrast_def) as f32
-            / (self.ctrls.contrast_range as f32 * 0.35);
-        let contrast_mult = 2.0f32.powf(contrast_exp.clamp(-1.8, 1.8));
-        let sat_mult = (self.ctrls.saturation as f32 / self.ctrls.saturation_def.max(1) as f32)
-            .clamp(0.0, 2.5);
-
-        // Power line frequency: 0 = disabled (subtle rolling 100Hz mains ripple),
-        // 1 = 50 Hz filter (very subtle beat at 60Hz light), 2 = 60 Hz clean.
-        let (flicker_amp, flicker_cycles, flicker_phase) = match self.ctrls.power_line_freq {
-            0 => (0.045f32, 2.4f32, self.elapsed_sec * 18.0),
-            1 => (0.022f32, 1.6f32, self.elapsed_sec * 10.0),
-            _ => (0.0f32, 1.0f32, 0.0f32),
-        };
-
-        let r_scale = exp_mult * wb_r;
-        let g_scale = exp_mult * wb_g;
-        let b_scale = exp_mult * wb_b;
-        let inv_h = 1.0 / (h.max(1) as f32);
-
-        out_rgb
-            .par_chunks_mut(w * 3)
-            .enumerate()
-            .for_each(|(y, dst_row)| {
-                let src_row = &opt_f32[y * w * 3..(y + 1) * w * 3];
-                let row_flicker = if flicker_amp > 0.0 {
-                    1.0 + flicker_amp
-                        * (2.0 * std::f32::consts::PI * flicker_cycles * (y as f32 * inv_h)
-                            + flicker_phase)
-                            .sin()
-                } else {
-                    1.0
-                };
-                let rs = r_scale * row_flicker;
-                let gs = g_scale * row_flicker;
-                let bs = b_scale * row_flicker;
-
-                for x in 0..w {
-                    let i = x * 3;
-                    let mut r = src_row[i] * rs;
-                    let mut g = src_row[i + 1] * gs;
-                    let mut b = src_row[i + 2] * bs;
-
-                    // Soft shoulder highlight rolloff (like CMOS ISP tone curve)
-                    r = soft_clip(r);
-                    g = soft_clip(g);
-                    b = soft_clip(b);
-
-                    // Contrast around 0.5 + brightness offset
-                    r = (r - 0.5) * contrast_mult + 0.5 + bright_off;
-                    g = (g - 0.5) * contrast_mult + 0.5 + bright_off;
-                    b = (b - 0.5) * contrast_mult + 0.5 + bright_off;
-
-                    // Saturation around BT.601 luma
-                    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                    r = luma + (r - luma) * sat_mult;
-                    g = luma + (g - luma) * sat_mult;
-                    b = luma + (b - luma) * sat_mult;
-
-                    dst_row[i] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    dst_row[i + 1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    dst_row[i + 2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                }
-            });
-    }
 }
 
-#[inline]
-fn soft_clip(v: f32) -> f32 {
-    if v <= 0.85 {
-        v.max(0.0)
-    } else {
-        0.85 + 0.15 * ((v - 0.85) / (0.15 + (v - 0.85)))
+/// Solves exact 3x3 projective homography `H` (`h[8] = 1.0`) mapping `src_quad[i] -> dst_quad[i]`
+/// via 8x8 partial-pivoted Gaussian elimination (< 0.5 µs).
+fn solve_homography_4pt(src: &[(f32, f32); 4], dst: &[(f32, f32); 4]) -> [f32; 9] {
+    let mut a = [[0.0f64; 9]; 8];
+    for i in 0..4 {
+        let (x, y) = (src[i].0 as f64, src[i].1 as f64);
+        let (u, v) = (dst[i].0 as f64, dst[i].1 as f64);
+        let r0 = i * 2;
+        a[r0] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
+        let r1 = r0 + 1;
+        a[r1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
     }
+
+    for col in 0..8 {
+        let mut piv = col;
+        let mut best = a[col][col].abs();
+        for row in (col + 1)..8 {
+            let v = a[row][col].abs();
+            if v > best {
+                best = v;
+                piv = row;
+            }
+        }
+        if best < 1e-12 {
+            return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        }
+        if piv != col {
+            a.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for c in col..9 {
+            a[col][c] /= diag;
+        }
+        for row in 0..8 {
+            if row == col {
+                continue;
+            }
+            let factor = a[row][col];
+            if factor.abs() > 1e-15 {
+                for c in col..9 {
+                    a[row][c] -= factor * a[col][c];
+                }
+            }
+        }
+    }
+
+    [
+        a[0][8] as f32,
+        a[1][8] as f32,
+        a[2][8] as f32,
+        a[3][8] as f32,
+        a[4][8] as f32,
+        a[5][8] as f32,
+        a[6][8] as f32,
+        a[7][8] as f32,
+        1.0,
+    ]
 }
 
 /// Computes normalized Planckian RGB white-balance channel gains relative to `ref_k`.
@@ -655,7 +910,6 @@ fn planckian_rgb(kelvin: f32) -> (f32, f32, f32) {
     } else {
         ((138.51773 * (t - 10.0).ln() - 305.0448) / 255.0).clamp(0.0, 1.0)
     };
-    // Invert relative to illuminant so higher WB K warms the image cleanly like UVC webcams
     (1.0 / b.max(0.25), 1.0 / g.max(0.25), 1.0 / r.max(0.25))
 }
 
@@ -724,12 +978,23 @@ fn estimate_shift_1d(prev: &[f32], curr: &[f32]) -> f32 {
 }
 
 #[inline]
-fn next_normal(state: &mut u64) -> f32 {
+fn next_u64(state: &mut u64) -> u64 {
     let mut x = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
     *state = x;
+    x
+}
+
+#[inline]
+fn next_unit(state: &mut u64) -> f32 {
+    (next_u64(state) >> 40) as f32 * (1.0 / 16_777_215.0)
+}
+
+#[inline]
+fn next_normal(state: &mut u64) -> f32 {
+    let x = next_u64(state);
     let a = (x & 0xFFFF) as i32;
     let b = ((x >> 16) & 0xFFFF) as i32;
     let c = ((x >> 32) & 0xFFFF) as i32;
@@ -747,26 +1012,37 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let prof = DeviceProfile::load(&root.join("profiles/logitech_c920.json")).unwrap();
         let mut tm = TemporalModel::new(&prof);
+
+        // Verify Requirement 7: defaults are "manual"
+        assert_eq!(tm.ctrls.exposure_auto, 1);
+        assert!(!tm.ctrls.wb_auto);
+        assert!(!tm.ctrls.focus_auto);
+
+        // Enable continuous modes as a client requesting "continuous" would
+        tm.ctrls.exposure_auto = 3;
+        tm.ctrls.wb_auto = true;
+        tm.ctrls.focus_auto = true;
+
         let dark = vec![40u8; 320 * 240 * 3];
         let bright = vec![200u8; 320 * 240 * 3];
 
         // Settle on dark scene
         for _ in 0..90 {
-            tm.step(&dark, 320, 240, 240, 1.0 / 30.0, None);
+            tm.step(&dark, 320, 240, 320, 240, 1.0 / 30.0, None);
         }
         assert_eq!(tm.ae_phase, HuntPhase::Settled);
         assert_eq!(tm.af_phase, HuntPhase::Settled);
         assert_eq!(tm.awb_phase, HuntPhase::Settled);
 
         // Sudden scene cut to bright scene must trigger hunting!
-        tm.step(&bright, 320, 240, 240, 1.0 / 30.0, None);
+        tm.step(&bright, 320, 240, 320, 240, 1.0 / 30.0, None);
         assert_ne!(tm.ae_phase, HuntPhase::Settled);
         assert_ne!(tm.af_phase, HuntPhase::Settled);
 
         // And must settle again within ~3 seconds
         let mut saw_defocus = false;
         for _ in 0..90 {
-            let opt = tm.step(&bright, 320, 240, 240, 1.0 / 30.0, None);
+            let opt = tm.step(&bright, 320, 240, 320, 240, 1.0 / 30.0, None);
             if opt.af_blur_weight > 0.15 {
                 saw_defocus = true;
             }
@@ -774,5 +1050,43 @@ mod tests {
         assert!(saw_defocus, "AF should visibly hunt through defocus on scene cut");
         assert_eq!(tm.ae_phase, HuntPhase::Settled);
         assert_eq!(tm.af_phase, HuntPhase::Settled);
+    }
+
+    #[test]
+    fn manual_mode_drives_3d_homography_grain_and_focus_breathing() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let prof = DeviceProfile::load(&root.join("profiles/logitech_c920.json")).unwrap();
+        let mut tm = TemporalModel::new(&prof);
+        let frame = vec![128u8; 320 * 240 * 3];
+
+        let mut h_first = [0.0f32; 9];
+        let mut h_moved = false;
+        let mut focus_min = 1.0f32;
+        let mut focus_max = 0.0f32;
+        let mut sigmas = Vec::new();
+
+        for i in 0..420 {
+            let opt = tm.step(&frame, 320, 240, 1920, 1080, 1.0 / 30.0, None);
+            if i == 0 {
+                h_first = opt.h_mat;
+            } else if (opt.h_mat[6] - h_first[6]).abs() > 1e-4
+                || (opt.h_mat[7] - h_first[7]).abs() > 1e-4
+            {
+                h_moved = true;
+            }
+            assert!(
+                (2.0..=5.0).contains(&opt.grain_sigma_luma),
+                "grain sigma out of [2,5]: {}",
+                opt.grain_sigma_luma
+            );
+            sigmas.push(opt.grain_sigma_luma);
+            focus_min = focus_min.min(opt.af_blur_weight);
+            focus_max = focus_max.max(opt.af_blur_weight);
+        }
+        assert!(h_moved, "3D projective perspective terms h6/h7 must vary smoothly");
+        assert!(
+            focus_max - focus_min > 0.15,
+            "focus breathing + refocus event must vary blur weight: min={focus_min} max={focus_max}"
+        );
     }
 }

@@ -376,3 +376,20 @@ void vcam_v4l2_cap_close(struct vcam_v4l2_cap *ctx) {
     close(ctx->fd);
     ctx->fd = -1;
 }
+
+int vcam_v4l2_query_capture_fmt(const char *path, uint32_t *out_w, uint32_t *out_h,
+                                uint32_t *out_pixfmt) {
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    int rc = xioctl(fd, VIDIOC_G_FMT, &fmt);
+    int err = errno;
+    close(fd);
+    if (rc < 0) return -err;
+    if (out_w) *out_w = fmt.fmt.pix.width;
+    if (out_h) *out_h = fmt.fmt.pix.height;
+    if (out_pixfmt) *out_pixfmt = fmt.fmt.pix.pixelformat;
+    return 0;
+}

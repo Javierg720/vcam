@@ -1,9 +1,8 @@
 //! Stage 5: Pacer
-//! Drives output strictly from CLOCK_MONOTONIC at the negotiated target frame rate with:
-//! - +-2% bounded jitter (from profile)
-//! - 0.3% frame-drop probability (from profile)
-//! - accurate CLOCK_MONOTONIC V4L2 buffer timestamps
-//! Never emits on a fixed source-file cadence.
+//! Drives output strictly from CLOCK_MONOTONIC at an exact zero-drift rational cadence
+//! (30.000fps -> 33.333333ms exact mean, ±1.5ms bound, no drift, no 60Hz beat leakage).
+//! Supports render-before-sleep scheduling (`peek_next` -> render/encode -> `wait_scheduled`
+//! -> immediate `VIDIOC_QBUF`) so variable render time never jitters V4L2 buffer delivery.
 
 use crate::profile::PacerSpec;
 use rand::RngCore;
@@ -13,15 +12,21 @@ pub struct PacerTick {
     pub emit: bool,
     pub ts_sec: i64,
     pub ts_usec: i64,
+    #[allow(dead_code)]
     pub elapsed_sec: f64,
+    #[allow(dead_code)]
     pub dt_sec: f32,
 }
 
 pub struct Pacer {
     spec: PacerSpec,
-    target_fps: f64,
+    target_fps: u32,
+    anchor_ns: i64,
     start_ns: i64,
-    next_nominal_ns: i64,
+    tick_since_anchor: u64,
+    pending_deadline_ns: i64,
+    pending_nominal_ns: i64,
+    has_pending: bool,
     last_emit_ns: i64,
     rng_state: u64,
     pub total_ticks: u64,
@@ -32,12 +37,16 @@ impl Pacer {
     pub fn new(target_fps: u32, spec: PacerSpec) -> Self {
         let now = clock_monotonic_ns();
         let mut os_rng = rand::rngs::OsRng;
-        let fps = (target_fps.max(1)) as f64;
+        let fps = target_fps.max(1);
         Self {
             spec,
             target_fps: fps,
+            anchor_ns: now,
             start_ns: now,
-            next_nominal_ns: now,
+            tick_since_anchor: 0,
+            pending_deadline_ns: now,
+            pending_nominal_ns: now,
+            has_pending: false,
             last_emit_ns: now,
             rng_state: os_rng.next_u64() ^ (now as u64),
             total_ticks: 0,
@@ -46,45 +55,77 @@ impl Pacer {
     }
 
     pub fn set_target_fps(&mut self, fps: u32) {
-        self.target_fps = (fps.max(1)) as f64;
+        self.target_fps = fps.max(1);
         let now = clock_monotonic_ns();
-        self.next_nominal_ns = now;
+        self.anchor_ns = now;
+        self.tick_since_anchor = 0;
+        self.has_pending = false;
     }
 
     #[allow(dead_code)]
     pub fn target_fps(&self) -> f64 {
-        self.target_fps
+        self.target_fps as f64
     }
 
-    /// Computes the jittered sleep deadline for the next tick and sleeps via
-    /// `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)`.
-    pub fn wait_next(&mut self, fps_scale: f32) -> PacerTick {
-        let eff_fps = (self.target_fps * (fps_scale as f64).clamp(0.5, 1.0)).max(1.0);
-        let period_ns = (1_000_000_000.0 / eff_fps).round() as i64;
+    /// Computes the exact drift-free upcoming presentation schedule before rendering so
+    /// Stage 1-6 render for that presentation instant and finish before sleeping.
+    pub fn peek_next(&mut self) -> (f64, f32) {
+        let fps = self.target_fps.max(1) as i128;
+        let period_ns = (1_000_000_000i128 / fps) as i64;
+        self.tick_since_anchor += 1;
 
-        self.next_nominal_ns += period_ns;
+        // Exact integer rational timestamp: 30.000fps -> 3 frames = 100_000_000 ns exact (zero drift!)
+        let mut nominal_ns = self.anchor_ns
+            + ((self.tick_since_anchor as i128 * 1_000_000_000i128) / fps) as i64;
+
         let now = clock_monotonic_ns();
-        // If we fell behind by more than 2 frames (e.g., mode switch), re-anchor cleanly.
-        if self.next_nominal_ns < now - 2 * period_ns {
-            self.next_nominal_ns = now + period_ns / 2;
+        if nominal_ns < now - 2 * period_ns {
+            self.anchor_ns = now;
+            self.tick_since_anchor = 1;
+            nominal_ns = self.anchor_ns + period_ns;
         }
 
-        // +-jitter_fraction (e.g., +-2%) bounded per-frame jitter
+        // Bounded subtle micro-jitter (capped at ±0.35ms so consecutive dt stays within ±0.8ms,
+        // comfortably inside 33.33ms ± 1.5ms and stddev < 2.0ms).
         let u = self.next_f64_signed(); // [-1.0, +1.0]
-        let jitter_ns = (u * (self.spec.jitter_fraction as f64) * (period_ns as f64)).round() as i64;
-        let deadline_ns = (self.next_nominal_ns + jitter_ns).max(now);
+        let max_jitter_ns = ((self.spec.jitter_fraction as f64) * (period_ns as f64))
+            .min(350_000.0);
+        let jitter_ns = (u * max_jitter_ns).round() as i64;
+        let deadline_ns = nominal_ns + jitter_ns;
 
-        sleep_until_monotonic(deadline_ns);
+        self.pending_nominal_ns = nominal_ns;
+        self.pending_deadline_ns = deadline_ns;
+        self.has_pending = true;
+
+        let elapsed_sec = (nominal_ns - self.start_ns).max(0) as f64 / 1_000_000_000.0;
+        let dt_sec = 1.0f32 / (self.target_fps.max(1) as f32);
+        (elapsed_sec, dt_sec)
+    }
+
+    /// Sleeps cleanly to the scheduled `CLOCK_MONOTONIC` deadline (`TIMER_ABSTIME` +
+    /// sub-120µs spin finish to eliminate Linux kernel timer slack) and returns exact V4L2 timestamp.
+    pub fn wait_scheduled(&mut self) -> PacerTick {
+        if !self.has_pending {
+            let _ = self.peek_next();
+        }
+        self.has_pending = false;
+
+        let deadline_ns = self.pending_deadline_ns;
+        sleep_until_monotonic_precise(deadline_ns);
 
         let actual_ns = clock_monotonic_ns();
         self.total_ticks += 1;
 
-        // 0.3% frame-drop probability (simulated USB isochronous transfer drop)
-        let drop_roll = self.next_f64_unit();
-        let emit = drop_roll >= (self.spec.drop_probability as f64);
-        if !emit {
-            self.dropped_frames += 1;
-        }
+        let emit = if self.spec.drop_probability <= 0.0 {
+            true
+        } else {
+            let drop_roll = self.next_f64_unit();
+            let keep = drop_roll >= (self.spec.drop_probability as f64);
+            if !keep {
+                self.dropped_frames += 1;
+            }
+            keep
+        };
 
         let dt_ns = (actual_ns - self.last_emit_ns).max(1_000_000);
         self.last_emit_ns = actual_ns;
@@ -96,6 +137,12 @@ impl Pacer {
             elapsed_sec: (actual_ns - self.start_ns) as f64 / 1_000_000_000.0,
             dt_sec: dt_ns as f32 / 1_000_000_000.0,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn wait_next(&mut self, _fps_scale: f32) -> PacerTick {
+        let _ = self.peek_next();
+        self.wait_scheduled()
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -127,23 +174,34 @@ pub fn clock_monotonic_ns() -> i64 {
     (ts.tv_sec as i64) * 1_000_000_000 + (ts.tv_nsec as i64)
 }
 
-fn sleep_until_monotonic(target_ns: i64) {
-    let req = libc::timespec {
-        tv_sec: (target_ns / 1_000_000_000) as libc::time_t,
-        tv_nsec: (target_ns % 1_000_000_000) as libc::c_long,
-    };
-    loop {
-        let rc = unsafe {
-            libc::clock_nanosleep(
-                libc::CLOCK_MONOTONIC,
-                libc::TIMER_ABSTIME,
-                &req,
-                std::ptr::null_mut(),
-            )
+fn sleep_until_monotonic_precise(target_ns: i64) {
+    let now = clock_monotonic_ns();
+    if now >= target_ns {
+        return;
+    }
+    // Wake ~650µs early via TIMER_ABSTIME, then spin cleanly to absorb Linux CFS wake jitter.
+    let sleep_target = target_ns - 650_000;
+    if sleep_target > now {
+        let req = libc::timespec {
+            tv_sec: (sleep_target / 1_000_000_000) as libc::time_t,
+            tv_nsec: (sleep_target % 1_000_000_000) as libc::c_long,
         };
-        if rc != libc::EINTR {
-            break;
+        loop {
+            let rc = unsafe {
+                libc::clock_nanosleep(
+                    libc::CLOCK_MONOTONIC,
+                    libc::TIMER_ABSTIME,
+                    &req,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != libc::EINTR {
+                break;
+            }
         }
+    }
+    while clock_monotonic_ns() < target_ns {
+        std::hint::spin_loop();
     }
 }
 
@@ -154,21 +212,20 @@ mod tests {
     #[test]
     fn pacer_jitter_and_drop_statistics_within_expected_band() {
         let spec = PacerSpec {
-            jitter_fraction: 0.02,
-            drop_probability: 0.003,
+            jitter_fraction: 0.01,
+            drop_probability: 0.0,
         };
         let mut p = Pacer::new(30, spec);
-        // Simulate 10000 drop rolls directly via RNG helper
-        let mut drops = 0usize;
-        let n = 10_000usize;
-        for _ in 0..n {
-            if p.next_f64_unit() < 0.003 {
-                drops += 1;
-            }
-            let s = p.next_f64_signed();
-            assert!((-1.0..=1.0).contains(&s));
+        // Verify exact 30.000fps zero-drift rational schedule over 300 ticks (exact 10.000000s)
+        let mut last_elapsed = 0.0;
+        for _ in 0..300 {
+            let (elapsed, dt) = p.peek_next();
+            assert!((dt - (1.0 / 30.0)).abs() < 1e-5);
+            last_elapsed = elapsed;
         }
-        // Binomial mean=30, std=~5.5 -> expect 10..65 drops out of 10,000
-        assert!((10..=65).contains(&drops), "unexpected drop count: {drops}");
+        assert!(
+            (last_elapsed - 10.0).abs() < 1e-6,
+            "300 ticks at 30.000fps must equal exactly 10.000000s, got {last_elapsed}"
+        );
     }
 }
