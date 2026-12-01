@@ -635,17 +635,14 @@ void vcam_render_scanlines(
                     b = sample_rgb_ch(p->src_rgb, sw, sh, ub, vb, 2);
                 }
 
+                float r_sharp = r, g_sharp = g, b_sharp = b;
                 float soft_w = csoft > focus_w ? csoft : focus_w;
-                if (has_blur && (soft_w > 0.005f || fabsf(usm_g) > 0.005f)) {
+                if (has_blur && soft_w > 0.005f) {
                     float bl[3];
                     sample_rgb_all(p->blur_rgb, bw, bh, ug * blur_sx, vg * blur_sy, bl);
-                    float usm = usm_g * (1.0f - soft_w);
-                    float r_bl = r + (bl[0] - r) * soft_w;
-                    float g_bl = g + (bl[1] - g) * soft_w;
-                    float b_bl = b + (bl[2] - b) * soft_w;
-                    r = r_bl + (r - bl[0]) * usm;
-                    g = g_bl + (g - bl[1]) * usm;
-                    b = b_bl + (b - bl[2]) * usm;
+                    r = r + (bl[0] - r) * soft_w;
+                    g = g + (bl[1] - g) * soft_w;
+                    b = b + (bl[2] - b) * soft_w;
                 }
 
                 /* Persisted per-unit FPN (PRNU + DSNU) + black pedestal */
@@ -661,10 +658,16 @@ void vcam_render_scanlines(
                     b += pedestal_255;
                 }
 
-                /* Optical vignette + diagonal specular sheen */
-                r = r * vig + sheen * 1.04f;
-                g = g * vig + sheen;
-                b = b * vig + sheen * 0.95f;
+                /* Optical vignette + diagonal specular sheen (capped <= 15% opacity) */
+                r *= vig;
+                g *= vig;
+                b *= vig;
+                if (sheen > 0.0005f) {
+                    float sh_op = clampf(sheen * (1.0f / 255.0f), 0.0f, 0.15f);
+                    r = r + (255.0f - r) * sh_op;
+                    g = g + (250.0f - g) * sh_op;
+                    b = b + (242.0f - b) * sh_op;
+                }
 
                 /* Exposure + luminance drift + white balance + soft shoulder tone curve */
                 r = soft_clip_255(r * gr);
@@ -682,9 +685,7 @@ void vcam_render_scanlines(
                 g = y_l + (g - y_l) * sat_m;
                 b = y_l + (b - y_l) * sat_m;
 
-                /* Per-frame randomized Gaussian luma grain (sigma 2.0-5.0) + 40% chroma noise.
-                 * Blends 78% fine 1px grain with 62.5% 2x2 Bayer grain (0.78^2 + 0.625^2 = 1.0)
-                 * so sensor texture feels authentically demosaiced and survives MJPEG 8x8 DCT. */
+                /* Per-frame randomized Gaussian luma grain (sigma 1.0-1.8) + 25% chroma noise */
                 if ((x & 1) == 0) {
                     uint64_t bs = splitmix64(bayer_y_salt ^ ((uint64_t)(x >> 1) * 0xBF58476D1CE4E5B9ULL));
                     bayer_ny = fast_normal(&bs);
@@ -692,11 +693,31 @@ void vcam_render_scanlines(
                     bayer_cr = fast_normal(&bs) * sig_chroma;
                 }
                 float n_pix = fast_normal(&rng);
-                float n_luma = (0.60f * n_pix + 0.80f * bayer_ny) * sig_luma;
+                float n_luma = (0.45f * n_pix + 1.18f * bayer_ny) * sig_luma;
 
                 r += n_luma + 1.402f * bayer_cr;
                 g += n_luma - 0.344136f * bayer_cb - 0.714136f * bayer_cr;
                 b += n_luma + 1.772f * bayer_cb;
+
+                /* Light unsharp mask (radius 1.0px, default amount 0.40) AFTER grain using clean source detail */
+                if (fabsf(usm_g) > 0.005f) {
+                    float b1_r = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + 1.0f, vg, 0)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug - 1.0f, vg, 0)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + 1.0f, 0)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - 1.0f, 0));
+                    float b1_g = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + 1.0f, vg, 1)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug - 1.0f, vg, 1)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + 1.0f, 1)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - 1.0f, 1));
+                    float b1_b = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + 1.0f, vg, 2)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug - 1.0f, vg, 2)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + 1.0f, 2)
+                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - 1.0f, 2));
+                    float usm_amt = usm_g * (1.0f - soft_w) * contrast_m * vig;
+                    r += (r_sharp - b1_r) * gr * usm_amt;
+                    g += (g_sharp - b1_g) * gg * usm_amt;
+                    b += (b_sharp - b1_b) * gb * usm_amt;
+                }
 
                 size_t di = (size_t)x * 3;
                 dst_row[di]     = clamp_u8(r);

@@ -369,24 +369,73 @@
     });
   }
 
+  function mungeVideoBitrateSdp(sdp, minKbps = 6000, startKbps = 8000, maxKbps = 10000) {
+    const lines = sdp.split("\r\n");
+    const out = [];
+    let inVideo = false;
+    for (let i = 0; i < lines.length; i++) {
+      let line = lines[i];
+      if (line.startsWith("m=video ")) {
+        inVideo = true;
+      } else if (line.startsWith("m=")) {
+        inVideo = false;
+      }
+      if (inVideo && line.startsWith("b=AS:")) {
+        continue;
+      }
+      if (inVideo && line.startsWith("a=fmtp:") && !line.includes("x-google-start-bitrate")) {
+        line += `;x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+      }
+      out.push(line);
+      if (inVideo && line.startsWith("c=IN ")) {
+        out.push(`b=AS:${startKbps}`);
+      }
+    }
+    return out.join("\r\n");
+  }
+
   async function probeRtcStats(stream, durationMs = 2500) {
     const pc1 = new RTCPeerConnection();
     const pc2 = new RTCPeerConnection();
     pc1.onicecandidate = e => { if (e.candidate) pc2.addIceCandidate(e.candidate).catch(() => {}); };
     pc2.onicecandidate = e => { if (e.candidate) pc1.addIceCandidate(e.candidate).catch(() => {}); };
 
+    const senders = [];
     for (const track of stream.getVideoTracks()) {
-      pc1.addTrack(track, stream);
+      try { track.contentHint = "detail"; } catch (_) {}
+      senders.push(pc1.addTrack(track, stream));
     }
 
+    async function enforce1080p8Mbps() {
+      for (const sender of senders) {
+        try {
+          const params = sender.getParameters();
+          params.degradationPreference = "maintain-resolution";
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          params.encodings[0].maxBitrate = 8000000;
+          params.encodings[0].scaleResolutionDownBy = 1.0;
+          params.encodings[0].maxFramerate = 30;
+          await sender.setParameters(params);
+        } catch (_) {}
+      }
+    }
+
+    await enforce1080p8Mbps();
+
     const offer = await pc1.createOffer();
+    offer.sdp = mungeVideoBitrateSdp(offer.sdp, 6000, 8000, 10000);
     await pc1.setLocalDescription(offer);
     await pc2.setRemoteDescription(offer);
     const answer = await pc2.createAnswer();
+    answer.sdp = mungeVideoBitrateSdp(answer.sdp, 6000, 8000, 10000);
     await pc2.setLocalDescription(answer);
     await pc1.setRemoteDescription(answer);
 
-    await new Promise(r => setTimeout(r, 800));
+    await enforce1080p8Mbps();
+
+    await new Promise(r => setTimeout(r, 1200));
     const s1 = await pc1.getStats();
     let bytesStart = 0, framesStart = 0, tsStart = 0;
     s1.forEach(rep => {
@@ -415,7 +464,8 @@
           framesEncoded: rep.framesEncoded || 0,
           keyFramesEncoded: rep.keyFramesEncoded || 0,
           frameWidth: rep.frameWidth || 0,
-          frameHeight: rep.frameHeight || 0
+          frameHeight: rep.frameHeight || 0,
+          qualityLimitationReason: rep.qualityLimitationReason || "none"
         };
       }
     });
@@ -426,14 +476,23 @@
           bytesReceived: rep.bytesReceived || 0,
           framesReceived: rep.framesReceived || 0,
           framesDecoded: rep.framesDecoded || 0,
-          framesDropped: rep.framesDropped || 0
+          framesDropped: rep.framesDropped || 0,
+          frameWidth: rep.frameWidth || 0,
+          frameHeight: rep.frameHeight || 0
         };
       }
     });
 
+    const appliedParams = senders[0] ? senders[0].getParameters() : {};
     pc1.close();
     pc2.close();
-    return { outbound, inbound };
+    return {
+      degradationPreference: appliedParams.degradationPreference || null,
+      targetMaxBitrate: (appliedParams.encodings && appliedParams.encodings[0]) ? appliedParams.encodings[0].maxBitrate : null,
+      encodedAt1080p: outbound.frameWidth === 1920 && outbound.frameHeight === 1080,
+      outbound,
+      inbound
+    };
   }
 
   function emitReportToConsole(report) {

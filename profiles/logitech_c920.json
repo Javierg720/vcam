@@ -106,7 +106,7 @@
       "min": 0,
       "max": 255,
       "step": 1,
-      "default": 128
+      "default": 160
     },
     {
       "key": "backlight_compensation",
@@ -227,7 +227,7 @@
   "temporal": {
     "rolling_shutter_readout": 0.72,
     "rolling_shutter_gain": 1.0,
-    "jitter_sigma": 1.35,
+    "jitter_sigma": 0.65,
     "jitter_stiffness": 6.0,
     "jitter_damping": 4.2,
     "ae_target_luma": 0.46,
@@ -243,7 +243,7 @@
     "drop_probability": 0.0
   },
   "encoder": {
-    "mjpeg_quality": 78,
+    "mjpeg_quality": 82,
     "keyframe_interval_min": 15,
     "keyframe_interval_max": 30
   }

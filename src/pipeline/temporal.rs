@@ -485,9 +485,11 @@ impl TemporalModel {
         let af_blur_weight = (focus_err / 90.0).clamp(0.0, 0.96);
         let af_blur_radius = (2 + (focus_err / 20.0).round() as usize).clamp(2, 10);
 
-        let sharp_norm = (self.ctrls.sharpness - self.ctrls.sharpness_def) as f32
+        // Sharpness: default 160 -> exact 0.40 post-grain USM amount (radius 1.0),
+        // while keeping UVC sharpness slider (0..255) smoothly responsive across the full range.
+        let sharp_delta = (self.ctrls.sharpness - self.ctrls.sharpness_def) as f32
             / (self.ctrls.sharpness_range as f32 * 0.5);
-        let sharpness_gain = (sharp_norm * 0.95).clamp(-0.65, 1.15);
+        let sharpness_gain = (0.40 + sharp_delta * 0.65).clamp(-0.35, 1.15);
 
         // 9. Requirement 4: Non-periodic luminance drift (3-7s wobble, 2-4 levels + slow random walk)
         let n_walk = next_normal(&mut self.rng_state);
@@ -544,14 +546,12 @@ impl TemporalModel {
         let (sheen_active, sheen_cos, sheen_sin, sheen_pos, sheen_inv_w, sheen_amp) =
             self.step_specular_sheen(dt);
 
-        // 12. Requirement 3: Per-frame randomized Gaussian luma grain sigma in [2.0, 5.0]
-        //     plus chroma noise at ~40% of that strength.
-        //     Mix a fresh per-frame random draw with a non-periodic slow envelope so sigma
-        //     visibly varies every frame while staying strictly inside [2.0, 5.0].
+        // 12. Noise: Per-frame randomized Gaussian luma grain sigma in [1.0, 1.8]
+        //     plus chroma noise at 25% of luma strength (targeting 2.0-3.0 mean luma delta, ±1.0 spread).
         let u_frame = next_unit(&mut self.rng_state);
         let env = 0.5 + 0.5 * self.noise.sample(t, 5.1, 801);
-        let grain_sigma_luma = (2.15 + 2.35 * u_frame + 0.50 * env).clamp(2.0, 5.0);
-        let grain_sigma_chroma = grain_sigma_luma * 0.40;
+        let grain_sigma_luma = (1.02 + 0.62 * u_frame + 0.16 * env).clamp(1.0, 1.8);
+        let grain_sigma_chroma = grain_sigma_luma * 0.25;
         self.last_grain_sigma = grain_sigma_luma;
 
         OpticsParams {
@@ -604,21 +604,21 @@ impl TemporalModel {
         let ptz_x = pan_norm.clamp(-1.0, 1.0) * max_ptz_shift;
         let ptz_y = tilt_norm.clamp(-1.0, 1.0) * max_ptz_shift;
 
-        // Smooth non-periodic 3D drift (cycles strictly in 8-20s, zero sine!)
-        let rot_deg = 2.0 * self.noise.sample_fbm2(t, 13.7, 101);
+        // Smooth non-periodic 3D drift (halved speed: cycles strictly in 20-40s, zero sine!)
+        let rot_deg = 1.5 * self.noise.sample_fbm2(t, 27.4, 101);
         let theta = rot_deg.to_radians();
         let cos_t = theta.cos();
         let sin_t = theta.sin();
 
-        let tx_px = 6.0 * self.noise.sample_fbm2(t, 11.3, 102) + self.jitter_x;
-        let ty_px = 6.0 * self.noise.sample_fbm2(t, 15.9, 103) + self.jitter_y;
+        let tx_px = 4.0 * self.noise.sample_fbm2(t, 22.6, 102) + self.jitter_x;
+        let ty_px = 4.0 * self.noise.sample_fbm2(t, 31.8, 103) + self.jitter_y;
         // Convert pixel translation into [-1, +1] normalized coordinates (2.0 / width)
         let tx_norm = (tx_px * 2.0) / ow;
         let ty_norm = (ty_px * 2.0) / oh;
 
-        // Independent perspective shift on each of the 4 corners (cycles 9.4s..19.1s)
-        let corner_cycles_x = [9.4, 16.7, 12.1, 18.4];
-        let corner_cycles_y = [10.7, 14.3, 17.6, 19.1];
+        // Independent perspective shift on each of the 4 corners (cycles 20.8s..38.2s)
+        let corner_cycles_x = [20.8, 33.4, 24.2, 36.8];
+        let corner_cycles_y = [21.4, 28.6, 35.2, 38.2];
         let corner_amp_x = (11.0 * 2.0) / ow; // ±11px independent horizontal corner perspective
         let corner_amp_y = (8.0 * 2.0) / oh;  // ±8px independent vertical corner perspective
 
@@ -696,8 +696,8 @@ impl TemporalModel {
             // Quintic ease across [-1.35 .. +1.35]
             let ease = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
             let pos = -1.35 + 2.70 * ease;
-            // Smooth fade-in and fade-out at sweep endpoints
-            let amp = 0.020 * (4.0 * p * (1.0 - p)).sqrt();
+            // Smooth fade-in and fade-out; capped well below 15% opacity (further attenuated over text zone)
+            let amp = 0.12 * (4.0 * p * (1.0 - p)).sqrt();
             return (
                 true,
                 self.sheen_angle_rad.cos(),
@@ -1075,8 +1075,8 @@ mod tests {
                 h_moved = true;
             }
             assert!(
-                (2.0..=5.0).contains(&opt.grain_sigma_luma),
-                "grain sigma out of [2,5]: {}",
+                (1.0..=1.8).contains(&opt.grain_sigma_luma),
+                "grain sigma out of [1.0,1.8]: {}",
                 opt.grain_sigma_luma
             );
             sigmas.push(opt.grain_sigma_luma);

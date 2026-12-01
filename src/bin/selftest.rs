@@ -62,34 +62,33 @@ fn monotonic_ns() -> i64 {
     (ts.tv_sec as i64) * 1_000_000_000 + (ts.tv_nsec as i64)
 }
 
-fn decode_luma_plane(raw: &[u8], w: u32, h: u32, pixfmt: u32) -> Result<Vec<f32>, String> {
-    let n = (w * h) as usize;
-    let mut luma = vec![0.0f32; n];
+fn decode_luma_plane(raw: &[u8], w: u32, h: u32, pixfmt: u32) -> Result<(u32, u32, Vec<f32>), String> {
     if pixfmt == FOURCC_MJPG {
         let mut dec = jpeg_decoder::Decoder::new(raw);
         let rgb = dec
             .decode()
             .map_err(|e| format!("jpeg decode failed: {e}"))?;
         let info = dec.info().ok_or("missing jpeg info")?;
-        if info.width as u32 != w || info.height as u32 != h {
-            return Err(format!(
-                "decoded size {}x{} != expected {}x{}",
-                info.width, info.height, w, h
-            ));
-        }
+        let enc_w = info.width as u32;
+        let enc_h = info.height as u32;
+        let n = (enc_w * enc_h) as usize;
+        let mut luma = vec![0.0f32; n];
         for i in 0..n {
             let p = i * 3;
             luma[i] = 0.299 * rgb[p] as f32
                 + 0.587 * rgb[p + 1] as f32
                 + 0.114 * rgb[p + 2] as f32;
         }
+        Ok((enc_w, enc_h, luma))
     } else {
         // YUYV: luma bytes are at even offsets
+        let n = (w * h) as usize;
+        let mut luma = vec![0.0f32; n];
         for i in 0..n {
             luma[i] = raw.get(i * 2).copied().unwrap_or(0) as f32;
         }
+        Ok((w, h, luma))
     }
-    Ok(luma)
 }
 
 fn main() {
@@ -181,50 +180,61 @@ fn main() {
     let over_45 = dts_ms.iter().filter(|&&d| d > 45.0).count();
 
     eprintln!("[selftest] decoding {count} captured {cap_w}x{cap_h} frames in parallel...");
-    let luma_planes: Vec<Vec<f32>> = packets
+    let decoded: Vec<(u32, u32, Vec<f32>)> = packets
         .par_iter()
         .map(|pkt| decode_luma_plane(pkt, cap_w, cap_h, cap_fmt).expect("decode frame"))
         .collect();
 
-    let luma_deltas: Vec<f64> = (1..luma_planes.len())
+    let enc_w_min = decoded.iter().map(|d| d.0).min().unwrap_or(0);
+    let enc_w_max = decoded.iter().map(|d| d.0).max().unwrap_or(0);
+    let enc_h_min = decoded.iter().map(|d| d.1).min().unwrap_or(0);
+    let enc_h_max = decoded.iter().map(|d| d.1).max().unwrap_or(0);
+    let all_encoded_1080p = enc_w_min == 1920 && enc_w_max == 1920 && enc_h_min == 1080 && enc_h_max == 1080;
+
+    let luma_deltas: Vec<f64> = (1..decoded.len())
         .into_par_iter()
         .map(|i| {
-            let a = &luma_planes[i - 1];
-            let b = &luma_planes[i];
-            let sum: f64 = a
+            let a = &decoded[i - 1].2;
+            let b = &decoded[i].2;
+            let n = a.len().min(b.len()).max(1);
+            let sum: f64 = a[..n]
                 .iter()
-                .zip(b.iter())
+                .zip(b[..n].iter())
                 .map(|(&x, &y)| (x - y).abs() as f64)
                 .sum();
-            sum / a.len().max(1) as f64
+            sum / n as f64
         })
         .collect();
 
     let ld_mean = luma_deltas.iter().sum::<f64>() / luma_deltas.len().max(1) as f64;
     let ld_min = luma_deltas.iter().copied().fold(f64::INFINITY, f64::min);
     let ld_max = luma_deltas.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let ld_spread = (ld_max - ld_mean).max(ld_mean - ld_min);
     let avg_pkt_kb =
         (packets.iter().map(|p| p.len()).sum::<usize>() as f64 / packets.len().max(1) as f64)
             / 1024.0;
 
     println!("=== vcam 150-Frame Self-Test Report ===");
     println!("device:               {dev}");
-    println!("output_resolution:    {cap_w}x{cap_h}");
+    println!("capture_resolution:   {cap_w}x{cap_h}");
+    println!("encoded_frameWidth:   {}..{}  encoded_frameHeight: {}..{}  (1080p_all={})", enc_w_min, enc_w_max, enc_h_min, enc_h_max, all_encoded_1080p);
     println!("frames_captured:      {count} (elapsed: {total_sec:.3}s, eff_fps: {:.3})", (count - 1) as f64 / total_sec);
     println!("avg_packet_kb:        {avg_pkt_kb:.1} KB");
     println!(
         "dtMs:                 mean={dt_mean:.3}  stddev={dt_std:.3}  min={dt_min:.3}  max={dt_max:.3}  (<20ms: {under_20}, >45ms: {over_45})"
     );
     println!(
-        "luma_delta:           mean={ld_mean:.3}  min={ld_min:.3}  max={ld_max:.3}"
+        "luma_delta:           mean={ld_mean:.3}  min={ld_min:.3}  max={ld_max:.3}  spread=±{ld_spread:.3}"
     );
 
     let pass = cap_w == 1920
         && cap_h == 1080
+        && all_encoded_1080p
         && dt_std < 2.0
         && under_20 == 0
         && over_45 == 0
-        && (3.0..=6.0).contains(&ld_mean);
+        && (2.0..=3.0).contains(&ld_mean)
+        && ld_spread <= 1.15;
 
     println!("status:               {}", if pass { "PASS" } else { "FAIL" });
     if !pass {

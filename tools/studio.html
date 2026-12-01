@@ -350,8 +350,9 @@
 
     <div class="card-title" style="margin-top:2px;"><span>Framing Mode</span></div>
     <div class="row">
-      <button class="btn active" id="fit-cover" style="flex:1">Fill 16:9 (Cover)</button>
-      <button class="btn" id="fit-contain" style="flex:1">Fit Whole Media (Contain)</button>
+      <button class="btn active" id="fit-document" style="flex:1">Document (65%)</button>
+      <button class="btn" id="fit-cover" style="flex:1">Fill 16:9 (Cover)</button>
+      <button class="btn" id="fit-contain" style="flex:1">Fit Whole (Contain)</button>
     </div>
 
     <div class="card-title" style="margin-top:4px;"><span>Or Load Local File Path</span></div>
@@ -383,6 +384,7 @@
   const progressText = document.getElementById("progress-text");
   const mediaListEl = document.getElementById("media-list");
   const controlsGrid = document.getElementById("controls-grid");
+  const fitDocBtn = document.getElementById("fit-document");
   const fitCoverBtn = document.getElementById("fit-cover");
   const fitContainBtn = document.getElementById("fit-contain");
   const localPathInput = document.getElementById("local-path-input");
@@ -391,7 +393,7 @@
   const toastEl = document.getElementById("toast");
 
   let currentState = null;
-  let currentFit = "cover";
+  let currentFit = "document";
   let toastTimer = null;
 
   function showToast(msg, kind = "ok") {
@@ -414,7 +416,8 @@
   }
 
   function updateFitButtons(fit) {
-    currentFit = fit === "contain" ? "contain" : "cover";
+    currentFit = (fit === "cover" || fit === "contain") ? fit : "document";
+    fitDocBtn.classList.toggle("active", currentFit === "document");
     fitCoverBtn.classList.toggle("active", currentFit === "cover");
     fitContainBtn.classList.toggle("active", currentFit === "contain");
   }
@@ -675,6 +678,10 @@
     }
   });
 
+  fitDocBtn.addEventListener("click", () => {
+    updateFitButtons("document");
+    if (currentState) selectSource(currentState.source, "document");
+  });
   fitCoverBtn.addEventListener("click", () => {
     updateFitButtons("cover");
     if (currentState) selectSource(currentState.source, "cover");

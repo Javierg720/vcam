@@ -466,7 +466,7 @@ fn main() {
                 Err("Usage: ./vcam set-source <path|synthetic://office> [--fit cover|contain]".into())
             } else {
                 let src = &args[2];
-                let mut fit = "cover".to_string();
+                let mut fit = "document".to_string();
                 let mut i = 3;
                 while i < args.len() {
                     if args[i] == "--fit" {

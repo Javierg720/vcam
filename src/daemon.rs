@@ -31,7 +31,7 @@ extern "C" fn handle_sigterm(_sig: libc::c_int) {
 }
 
 fn default_fit() -> String {
-    "cover".to_string()
+    "document".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

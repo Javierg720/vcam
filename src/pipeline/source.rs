@@ -39,28 +39,52 @@ extern "C" {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FitMode {
+    Document,
     Cover,
     Contain,
 }
 
 impl FitMode {
     pub fn from_str(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("contain") {
+        if s.eq_ignore_ascii_case("cover") {
+            Self::Cover
+        } else if s.eq_ignore_ascii_case("contain") {
             Self::Contain
         } else {
-            Self::Cover
+            Self::Document
         }
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Document => "document",
             Self::Cover => "cover",
             Self::Contain => "contain",
         }
     }
 
-    fn ffmpeg_vf(&self, w: u32, h: u32) -> String {
+    fn ffmpeg_vf(&self, w: u32, h: u32, is_static: bool) -> String {
         match self {
+            Self::Document => {
+                // Keep document centered at ~65% of visible 1080p frame height with all 4 edges
+                // cleanly visible and seamless blurred-surface margin extension (zero letterbox bars).
+                if is_static {
+                    format!(
+                        "split[bg][fg];\
+                         [bg]scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},gblur=sigma=18[bgf];\
+                         [fg]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,\
+                         geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*min(1,min(X/48,(W-X)/48))*min(1,min(Y/48,(H-Y)/48))'[fgf];\
+                         [bgf][fgf]overlay=(W-w)/2:(H-h)/2,format=rgb24"
+                    )
+                } else {
+                    format!(
+                        "split[bg][fg];\
+                         [bg]scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},gblur=sigma=18[bgf];\
+                         [fg]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fgf];\
+                         [bgf][fgf]overlay=(W-w)/2:(H-h)/2,format=rgb24"
+                    )
+                }
+            }
             Self::Cover => format!(
                 "scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}"
             ),
@@ -165,7 +189,7 @@ impl FrameSource {
         native_h: u32,
         default_fps: u32,
     ) -> Result<Self, String> {
-        Self::open_with_fit(spec, native_w, native_h, default_fps, FitMode::Cover)
+        Self::open_with_fit(spec, native_w, native_h, default_fps, FitMode::Document)
     }
 
     pub fn open_with_fit(
@@ -221,7 +245,7 @@ impl FrameSource {
     ) -> Result<Self, String> {
         let orig_dims = probe_media_dims(path);
         let (canvas_w, canvas_h) = compute_canvas_dims(native_w, native_h, orig_dims);
-        let vf = fit.ffmpeg_vf(canvas_w, canvas_h);
+        let vf = fit.ffmpeg_vf(canvas_w, canvas_h, true);
         let output = Command::new("ffmpeg")
             .env("VCAM_INTERNAL_RAW", "1")
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
@@ -826,7 +850,7 @@ fn spawn_ffmpeg_decoder(
     height: u32,
     fit: FitMode,
 ) -> Result<Child, String> {
-    let vf = fit.ffmpeg_vf(width, height);
+    let vf = fit.ffmpeg_vf(width, height, false);
     Command::new("ffmpeg")
         .env("VCAM_INTERNAL_RAW", "1")
         .args([
