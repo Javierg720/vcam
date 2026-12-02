@@ -14,13 +14,15 @@
   },
   "default_format": "MJPG",
   "modes": [
-    { "width": 1920, "height": 1080, "fps": [30, 24, 15], "formats": ["MJPG", "YUYV"] },
-    { "width": 1280, "height": 720,  "fps": [30, 24, 15], "formats": ["MJPG", "YUYV"] },
-    { "width": 960,  "height": 540,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] },
-    { "width": 800,  "height": 600,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] },
-    { "width": 640,  "height": 480,  "fps": [30, 24, 15], "formats": ["MJPG", "YUYV"] },
-    { "width": 640,  "height": 360,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] },
-    { "width": 320,  "height": 240,  "fps": [30, 15],     "formats": ["MJPG", "YUYV"] }
+    { "width": 1920, "height": 1080, "fps": [30, 24, 20, 15], "formats": ["MJPG"] },
+    { "width": 1280, "height": 720,  "fps": [30, 24, 20, 15], "formats": ["MJPG"] },
+    { "width": 960,  "height": 720,  "fps": [30, 24, 20, 15], "yuyv_fps": [15], "formats": ["MJPG", "YUYV"] },
+    { "width": 1024, "height": 576,  "fps": [30, 24, 20, 15], "yuyv_fps": [15], "formats": ["MJPG", "YUYV"] },
+    { "width": 800,  "height": 600,  "fps": [30, 24, 20, 15], "yuyv_fps": [24, 20, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 640,  "height": 480,  "fps": [30, 24, 20, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 640,  "height": 360,  "fps": [30, 24, 20, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 352,  "height": 288,  "fps": [30, 24, 20, 15], "formats": ["MJPG", "YUYV"] },
+    { "width": 320,  "height": 240,  "fps": [30, 24, 20, 15], "formats": ["MJPG", "YUYV"] }
   ],
   "controls": [
     {
@@ -61,7 +63,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "default": 0
+      "default": 1
     },
     {
       "key": "gain",
@@ -96,7 +98,7 @@
       "min": 2000,
       "max": 6500,
       "step": 10,
-      "default": 4000
+      "default": 4600
     },
     {
       "key": "sharpness",
@@ -106,7 +108,7 @@
       "min": 0,
       "max": 255,
       "step": 1,
-      "default": 160
+      "default": 128
     },
     {
       "key": "backlight_compensation",
@@ -126,7 +128,7 @@
       "min": 0,
       "max": 3,
       "step": 1,
-      "default": 1,
+      "default": 3,
       "menu_items": [
         { "index": 1, "label": "Manual Mode" },
         { "index": 3, "label": "Aperture Priority Mode" }
@@ -140,7 +142,7 @@
       "min": 3,
       "max": 2047,
       "step": 1,
-      "default": 250
+      "default": 166
     },
     {
       "key": "exposure_dynamic_framerate",
@@ -190,7 +192,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "default": 0
+      "default": 1
     },
     {
       "key": "zoom_absolute",
@@ -230,11 +232,11 @@
     "jitter_sigma": 0.65,
     "jitter_stiffness": 6.0,
     "jitter_damping": 4.2,
-    "ae_target_luma": 0.46,
+    "ae_target_luma": 0.462745,
     "ae_overshoot": 0.22,
     "af_optimal_focus": 60,
-    "af_hunt_amplitude": 48.0,
-    "awb_ref_temp_k": 4200.0,
+    "af_hunt_amplitude": 55.0,
+    "awb_ref_temp_k": 4600.0,
     "scene_change_luma_thresh": 0.08,
     "scene_change_chroma_thresh": 0.05
   },

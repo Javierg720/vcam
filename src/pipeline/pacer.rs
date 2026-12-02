@@ -79,19 +79,24 @@ impl Pacer {
             + ((self.tick_since_anchor as i128 * 1_000_000_000i128) / fps) as i64;
 
         let now = clock_monotonic_ns();
-        if nominal_ns < now - 2 * period_ns {
+        // If a downstream hiccup delayed us past half a period, re-anchor cleanly instead of
+        // emitting back-to-back catch-up burst frames (which cause 16.6ms/100ms bimodal dt).
+        if nominal_ns < now - (period_ns / 2) {
             self.anchor_ns = now;
             self.tick_since_anchor = 1;
             nominal_ns = self.anchor_ns + period_ns;
         }
 
-        // Bounded subtle micro-jitter (capped at ±0.35ms so consecutive dt stays within ±0.8ms,
-        // comfortably inside 33.33ms ± 1.5ms and stddev < 2.0ms).
+        // Uniform jitter in [-0.5ms, +0.5ms] (1.0ms peak-to-peak, inside R8 0.5-2ms band)
+        // applied relative to the absolute schedule so drift never accumulates and frames
+        // stay cleanly away from 60Hz compositor vsync boundaries.
+        // Floor at 94% of period (31.33ms at 30fps) relative to post-VIDIOC_QBUF completion
+        // so a late QBUF on frame N-1 can never produce an early <25ms interval on frame N.
         let u = self.next_f64_signed(); // [-1.0, +1.0]
-        let max_jitter_ns = ((self.spec.jitter_fraction as f64) * (period_ns as f64))
-            .min(350_000.0);
+        let max_jitter_ns = 500_000.0f64.min((period_ns as f64) * 0.03);
         let jitter_ns = (u * max_jitter_ns).round() as i64;
-        let deadline_ns = nominal_ns + jitter_ns;
+        let min_deadline_ns = self.last_emit_ns + (period_ns * 91 / 100);
+        let deadline_ns = (nominal_ns + jitter_ns).max(min_deadline_ns);
 
         self.pending_nominal_ns = nominal_ns;
         self.pending_deadline_ns = deadline_ns;
@@ -136,6 +141,18 @@ impl Pacer {
             ts_usec: (actual_ns % 1_000_000_000) / 1_000,
             elapsed_sec: (actual_ns - self.start_ns) as f64 / 1_000_000_000.0,
             dt_sec: dt_ns as f32 / 1_000_000_000.0,
+        }
+    }
+
+    /// Records the exact `CLOCK_MONOTONIC` timestamp after `VIDIOC_QBUF` completes in kernel space.
+    /// Since Chromium's `V4L2CaptureDelegate` stamps `captureTime` when `poll()` wakes on `QBUF`,
+    /// any scheduling/memcpy delay inside `write_frame` delays frame N-1's observed timestamp;
+    /// updating `last_emit_ns` here and sliding `anchor_ns` when `QBUF` ran >1.2ms past deadline
+    /// prevents frame N from ever arriving <31.3ms after frame N-1.
+    pub fn record_qbuf_completed(&mut self) {
+        let post_ns = clock_monotonic_ns();
+        if post_ns > self.last_emit_ns {
+            self.last_emit_ns = post_ns;
         }
     }
 

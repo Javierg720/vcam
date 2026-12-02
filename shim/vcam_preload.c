@@ -654,6 +654,22 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
         uint32_t cur_h = __atomic_load_n(&shm->active_height, __ATOMIC_ACQUIRE);
 
         if (fmt != cur_fmt || w != cur_w || h != cur_h) {
+            uint32_t req_fps = __atomic_load_n(&shm->active_fps, __ATOMIC_ACQUIRE);
+            uint32_t fbit = pixfmt_to_bit(fmt);
+            for (uint32_t mi = 0; mi < shm->num_modes && mi < VCAM_MAX_MODES; mi++) {
+                if ((shm->modes[mi].format_mask & fbit) == 0) continue;
+                if (shm->modes[mi].width == w && shm->modes[mi].height == h && shm->modes[mi].num_fps > 0) {
+                    bool fps_ok = false;
+                    uint32_t max_mode_fps = shm->modes[mi].fps[0];
+                    for (uint32_t fi = 0; fi < shm->modes[mi].num_fps && fi < VCAM_MAX_FPS; fi++) {
+                        uint32_t mf = shm->modes[mi].fps[fi];
+                        if (mf == req_fps) fps_ok = true;
+                        if (mf > max_mode_fps) max_mode_fps = mf;
+                    }
+                    if (!fps_ok) req_fps = max_mode_fps;
+                    break;
+                }
+            }
             struct vcam_ipc_req ireq;
             struct vcam_ipc_resp iresp;
             memset(&ireq, 0, sizeof(ireq));
@@ -663,7 +679,7 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
             ireq.pixfmt = fmt;
             ireq.width = w;
             ireq.height = h;
-            ireq.fps = __atomic_load_n(&shm->active_fps, __ATOMIC_ACQUIRE);
+            ireq.fps = req_fps;
             int rc = send_ipc_request(shm, &ireq, &iresp);
             if (rc < 0) {
                 errno = -rc;
@@ -675,7 +691,12 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
                 atomic_store_explicit(&fd_changed_mode[fd], 1, memory_order_release);
             }
         }
-        int krc = real_ioctl(fd, req, f);
+        int krc = -1;
+        for (int attempt = 0; attempt < 12; attempt++) {
+            krc = real_ioctl(fd, req, f);
+            if (krc == 0 || (errno != EBUSY && errno != EAGAIN)) break;
+            usleep(2000);
+        }
         if (krc == 0) {
             /* Keep colorspace/sizeimage canonicalized */
             f->fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
@@ -705,12 +726,15 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
         uint32_t num = sp->parm.capture.timeperframe.numerator;
         uint32_t den = sp->parm.capture.timeperframe.denominator;
         uint32_t req_fps = (num > 0 && den > 0) ? (den + num / 2) / num : 30;
+        uint32_t cur_fmt = __atomic_load_n(&shm->active_pixfmt, __ATOMIC_ACQUIRE);
+        uint32_t cur_fbit = pixfmt_to_bit(cur_fmt);
         uint32_t cur_w = __atomic_load_n(&shm->active_width, __ATOMIC_ACQUIRE);
         uint32_t cur_h = __atomic_load_n(&shm->active_height, __ATOMIC_ACQUIRE);
         uint32_t best_fps = 30;
         uint32_t best_diff = UINT32_MAX;
 
         for (uint32_t i = 0; i < shm->num_modes && i < VCAM_MAX_MODES; i++) {
+            if (cur_fbit != 0 && (shm->modes[i].format_mask & cur_fbit) == 0) continue;
             if (shm->modes[i].width == cur_w && shm->modes[i].height == cur_h) {
                 for (uint32_t j = 0; j < shm->modes[i].num_fps && j < VCAM_MAX_FPS; j++) {
                     uint32_t f = shm->modes[i].fps[j];
@@ -734,6 +758,20 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
             send_ipc_request(shm, &ireq, &iresp);
             if (fd >= 0 && fd < TRACKED_FD_MAX && best_fps != 30) {
                 atomic_store_explicit(&fd_changed_mode[fd], 1, memory_order_release);
+            }
+        }
+
+        /* R3: ensure current exposure_time_absolute never exceeds what best_fps can service */
+        {
+            struct vcam_ctrl_entry *ec = find_ctrl(shm, V4L2_CID_EXPOSURE_ABSOLUTE);
+            if (ec) {
+                int32_t max_exp = ((int32_t)(1000000u / (best_fps ? best_fps : 30)) - 3000) / 100;
+                if (max_exp < 3) max_exp = 3;
+                int32_t cur_exp = __atomic_load_n(&ec->cur_val, __ATOMIC_ACQUIRE);
+                if (cur_exp > max_exp) {
+                    __atomic_store_n(&ec->cur_val, max_exp, __ATOMIC_RELEASE);
+                    __atomic_fetch_add(&shm->ctrl_seq, 1, __ATOMIC_RELEASE);
+                }
             }
         }
 
@@ -828,7 +866,7 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
         if (!ctrl) { errno = EFAULT; return -1; }
         struct vcam_ctrl_entry *c = find_ctrl(shm, ctrl->id);
         if (!c) { errno = EINVAL; return -1; }
-        ctrl->value = __atomic_load_n(&c->cur_val, __ATOMIC_ACQUIRE);
+        ctrl->value = snap_ctrl_val(c, __atomic_load_n(&c->cur_val, __ATOMIC_ACQUIRE));
         return 0;
     }
 
@@ -840,6 +878,54 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
         int rc = validate_ctrl_val(c, ctrl->value);
         if (rc < 0) { errno = -rc; return -1; }
         int32_t snapped = snap_ctrl_val(c, ctrl->value);
+        if (ctrl->id == V4L2_CID_EXPOSURE_ABSOLUTE) {
+            uint32_t cur_fps = __atomic_load_n(&shm->active_fps, __ATOMIC_ACQUIRE);
+            if (cur_fps == 0) cur_fps = 30;
+            int32_t max_exp = ((int32_t)(1000000u / cur_fps) - 3000) / 100;
+            if (max_exp < 3) max_exp = 3;
+            struct vcam_ctrl_entry *dyn = find_ctrl(shm, V4L2_CID_EXPOSURE_AUTO_PRIORITY);
+            int dyn_on = dyn ? __atomic_load_n(&dyn->cur_val, __ATOMIC_ACQUIRE) : 1;
+            if (dyn_on != 0) {
+                uint32_t best_fps = 0;
+                uint32_t cur_fmt = __atomic_load_n(&shm->active_pixfmt, __ATOMIC_ACQUIRE);
+                uint32_t cur_fbit = pixfmt_to_bit(cur_fmt);
+                uint32_t cur_w = __atomic_load_n(&shm->active_width, __ATOMIC_ACQUIRE);
+                uint32_t cur_h = __atomic_load_n(&shm->active_height, __ATOMIC_ACQUIRE);
+                for (uint32_t mi = 0; mi < shm->num_modes && mi < VCAM_MAX_MODES; mi++) {
+                    if (cur_fbit != 0 && (shm->modes[mi].format_mask & cur_fbit) == 0) continue;
+                    if (shm->modes[mi].width == cur_w && shm->modes[mi].height == cur_h) {
+                        for (uint32_t fi = 0; fi < shm->modes[mi].num_fps && fi < VCAM_MAX_FPS; fi++) {
+                            uint32_t f = shm->modes[mi].fps[fi];
+                            if (f == 0) continue;
+                            int32_t f_max = ((int32_t)(1000000u / f) - 3000) / 100;
+                            if (f_max >= snapped && f > best_fps) {
+                                best_fps = f;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (best_fps > 0) {
+                    if (best_fps != cur_fps) {
+                        struct vcam_ipc_req ireq;
+                        struct vcam_ipc_resp iresp;
+                        memset(&ireq, 0, sizeof(ireq));
+                        ireq.magic = VCAM_IPC_MAGIC;
+                        ireq.op = VCAM_IPC_SET_FPS;
+                        ireq.fps = best_fps;
+                        send_ipc_request(shm, &ireq, &iresp);
+                    }
+                } else if (snapped > max_exp) {
+                    snapped = max_exp;
+                }
+            } else if (snapped > max_exp) {
+                snapped = max_exp;
+            }
+        }
+        if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE) {
+            struct vcam_ctrl_entry *fa = find_ctrl(shm, V4L2_CID_FOCUS_AUTO);
+            if (fa) __atomic_store_n(&fa->cur_val, 0, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&c->cur_val, snapped, __ATOMIC_RELEASE);
         __atomic_fetch_add(&shm->ctrl_seq, 1, __ATOMIC_RELEASE);
         ctrl->value = snapped;
@@ -865,7 +951,8 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
             } else if (ecs->which == V4L2_CTRL_WHICH_MAX_VAL) {
                 ecs->controls[i].value = c->maximum;
             } else {
-                ecs->controls[i].value = __atomic_load_n(&c->cur_val, __ATOMIC_ACQUIRE);
+                ecs->controls[i].value =
+                    snap_ctrl_val(c, __atomic_load_n(&c->cur_val, __ATOMIC_ACQUIRE));
             }
         }
         return 0;
@@ -893,9 +980,64 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
             }
         }
         if (cmd == VIDIOC_S_EXT_CTRLS) {
+            bool has_focus_auto = false;
+            for (uint32_t i = 0; i < ecs->count; i++) {
+                if (ecs->controls[i].id == V4L2_CID_FOCUS_AUTO) {
+                    has_focus_auto = true;
+                    break;
+                }
+            }
             for (uint32_t i = 0; i < ecs->count; i++) {
                 struct vcam_ctrl_entry *c = find_ctrl(shm, ecs->controls[i].id);
                 int32_t snapped = snap_ctrl_val(c, ecs->controls[i].value);
+                if (ecs->controls[i].id == V4L2_CID_FOCUS_ABSOLUTE && !has_focus_auto) {
+                    struct vcam_ctrl_entry *fa = find_ctrl(shm, V4L2_CID_FOCUS_AUTO);
+                    if (fa) __atomic_store_n(&fa->cur_val, 0, __ATOMIC_RELEASE);
+                }
+                if (ecs->controls[i].id == V4L2_CID_EXPOSURE_ABSOLUTE) {
+                    uint32_t cur_fps = __atomic_load_n(&shm->active_fps, __ATOMIC_ACQUIRE);
+                    if (cur_fps == 0) cur_fps = 30;
+                    int32_t max_exp = ((int32_t)(1000000u / cur_fps) - 3000) / 100;
+                    if (max_exp < 3) max_exp = 3;
+                    struct vcam_ctrl_entry *dyn = find_ctrl(shm, V4L2_CID_EXPOSURE_AUTO_PRIORITY);
+                    int dyn_on = dyn ? __atomic_load_n(&dyn->cur_val, __ATOMIC_ACQUIRE) : 1;
+                    if (dyn_on != 0) {
+                        uint32_t best_fps = 0;
+                        uint32_t cur_fmt = __atomic_load_n(&shm->active_pixfmt, __ATOMIC_ACQUIRE);
+                        uint32_t cur_fbit = pixfmt_to_bit(cur_fmt);
+                        uint32_t cur_w = __atomic_load_n(&shm->active_width, __ATOMIC_ACQUIRE);
+                        uint32_t cur_h = __atomic_load_n(&shm->active_height, __ATOMIC_ACQUIRE);
+                        for (uint32_t mi = 0; mi < shm->num_modes && mi < VCAM_MAX_MODES; mi++) {
+                            if (cur_fbit != 0 && (shm->modes[mi].format_mask & cur_fbit) == 0) continue;
+                            if (shm->modes[mi].width == cur_w && shm->modes[mi].height == cur_h) {
+                                for (uint32_t fi = 0; fi < shm->modes[mi].num_fps && fi < VCAM_MAX_FPS; fi++) {
+                                    uint32_t f = shm->modes[mi].fps[fi];
+                                    if (f == 0) continue;
+                                    int32_t f_max = ((int32_t)(1000000u / f) - 3000) / 100;
+                                    if (f_max >= snapped && f > best_fps) {
+                                        best_fps = f;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if (best_fps > 0) {
+                            if (best_fps != cur_fps) {
+                                struct vcam_ipc_req ireq;
+                                struct vcam_ipc_resp iresp;
+                                memset(&ireq, 0, sizeof(ireq));
+                                ireq.magic = VCAM_IPC_MAGIC;
+                                ireq.op = VCAM_IPC_SET_FPS;
+                                ireq.fps = best_fps;
+                                send_ipc_request(shm, &ireq, &iresp);
+                            }
+                        } else if (snapped > max_exp) {
+                            snapped = max_exp;
+                        }
+                    } else if (snapped > max_exp) {
+                        snapped = max_exp;
+                    }
+                }
                 __atomic_store_n(&c->cur_val, snapped, __ATOMIC_RELEASE);
                 ecs->controls[i].value = snapped;
             }
@@ -917,6 +1059,17 @@ static int handle_v4l2_ioctl(int fd, unsigned long req, void *arg) {
             }
         }
         return rc;
+    }
+
+    case VIDIOC_REQBUFS:
+    case VIDIOC_STREAMON: {
+        int krc = -1;
+        for (int attempt = 0; attempt < 12; attempt++) {
+            krc = real_ioctl(fd, req, arg);
+            if (krc == 0 || (errno != EBUSY && errno != EAGAIN && errno != EINVAL)) break;
+            usleep(2000);
+        }
+        return krc;
     }
 
     default:
@@ -1224,37 +1377,14 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
 
 int close(int fd) {
     resolve_syms();
-    uint8_t restore = 0;
     if (fd >= 0 && fd < TRACKED_FD_MAX) {
-        restore = atomic_exchange_explicit(&fd_changed_mode[fd], 0, memory_order_acq_rel);
+        atomic_store_explicit(&fd_changed_mode[fd], 0, memory_order_release);
         atomic_store_explicit(&tracked_fds[fd], FD_UNKNOWN, memory_order_release);
     }
-    int rc = real_close(fd);
-    if (restore && !is_bypassed()) {
-        struct vcam_shm *shm = get_shm();
-        if (shm && shm->num_modes > 0) {
-            uint32_t nat_w = shm->modes[0].width;
-            uint32_t nat_h = shm->modes[0].height;
-            uint32_t nat_fps = (shm->modes[0].num_fps > 0) ? shm->modes[0].fps[0] : 30;
-            uint32_t cur_w = __atomic_load_n(&shm->active_width, __ATOMIC_ACQUIRE);
-            uint32_t cur_h = __atomic_load_n(&shm->active_height, __ATOMIC_ACQUIRE);
-            uint32_t cur_fps = __atomic_load_n(&shm->active_fps, __ATOMIC_ACQUIRE);
-            if (cur_w != nat_w || cur_h != nat_h || cur_fps != nat_fps) {
-                struct vcam_ipc_req ireq;
-                struct vcam_ipc_resp iresp;
-                memset(&ireq, 0, sizeof(ireq));
-                memset(&iresp, 0, sizeof(iresp));
-                ireq.magic = VCAM_IPC_MAGIC;
-                ireq.op = VCAM_IPC_SWITCH_MODE;
-                ireq.pixfmt = (shm->num_formats > 0) ? shm->formats[0] : V4L2_PIX_FMT_MJPEG;
-                ireq.width = nat_w;
-                ireq.height = nat_h;
-                ireq.fps = nat_fps;
-                send_ipc_request(shm, &ireq, &iresp);
-            }
-        }
-    }
-    return rc;
+    /* Never tear down & reallocate the OUTPUT stream on capture close(): doing so briefly
+     * drops V4L2_CAP_VIDEO_CAPTURE under exclusive_caps=1 during rapid open/close sweeps
+     * (causing NotFoundError / NotReadableError). The next reader's VIDIOC_S_FMT switches cleanly. */
+    return real_close(fd);
 }
 
 int dup(int oldfd) {

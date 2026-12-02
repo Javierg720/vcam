@@ -60,6 +60,14 @@ pub struct RuntimeState {
     pub source: String,
     #[serde(default = "default_fit")]
     pub fit: String,
+    #[serde(default)]
+    pub src_width: u32,
+    #[serde(default)]
+    pub src_height: u32,
+    #[serde(default)]
+    pub orig_width: u32,
+    #[serde(default)]
+    pub orig_height: u32,
 }
 
 pub fn state_file_path() -> PathBuf {
@@ -377,6 +385,9 @@ fn drain_ipc_commands(
                     fourcc_str(cmd.req.pixfmt)
                 );
                 // Render prime frame in requested mode before switching sink
+                if gpu.is_some() {
+                    temporal.set_camera_viewport(cmd.req.width, cmd.req.height);
+                }
                 let src_w = source.width;
                 let src_h = source.height;
                 let (src_slice, src_gen) = source.sample_borrow(0.0, &mut ws.src_scratch);
@@ -450,10 +461,15 @@ fn drain_ipc_commands(
                     *cur_w = out_w;
                     *cur_h = out_h;
                     *cur_fps = out_fps;
+                    if gpu.is_some() {
+                        temporal.set_camera_viewport(out_w, out_h);
+                    }
                     source.set_output_fps(out_fps);
                     shm.set_active_mode(out_fmt, out_w, out_h, out_fps);
                     write_preview_from_ws(rt_dir, native_w, native_h, out_w, out_h, out_fmt, ws);
                     mode_changed = true;
+                } else if gpu.is_some() {
+                    temporal.set_camera_viewport(*cur_w, *cur_h);
                 }
                 let _ = cmd.reply.send(VcamIpcResp {
                     magic: VCAM_IPC_MAGIC,
@@ -507,15 +523,27 @@ fn drain_ipc_commands(
                         Ok((new_src, req.source, fit))
                     }) {
                     Ok((new_src, src_str, fit)) => {
-                        optics.set_source_size(new_src.width, new_src.height);
-                        *source = new_src;
-                        temporal.notify_source_changed();
-                        state.source = if src_str.is_empty() {
+                        let next_source = if src_str.is_empty() {
                             "synthetic://office".to_string()
                         } else {
                             src_str
                         };
+                        if next_source != state.source {
+                            let _ = shm.set_control(crate::pipeline::temporal::CID_PAN_ABS, 0);
+                            let _ = shm.set_control(crate::pipeline::temporal::CID_TILT_ABS, 0);
+                            let _ = shm.set_control(crate::pipeline::temporal::CID_ZOOM_ABS, 100);
+                        }
+                        optics.set_source_size(new_src.width, new_src.height);
+                        *source = new_src;
+                        temporal.set_source_fit(fit);
+                        temporal.notify_source_changed();
+                        state.source = next_source;
                         state.fit = fit.as_str().to_string();
+                        state.src_width = source.width;
+                        state.src_height = source.height;
+                        let (ow, oh) = source.orig_dims.unwrap_or((source.width, source.height));
+                        state.orig_width = ow;
+                        state.orig_height = oh;
                         if let Ok(sj) = serde_json::to_string_pretty(state) {
                             let _ = fs::write(state_file_path(), sj);
                         }
@@ -656,6 +684,10 @@ pub fn run_daemon(
     );
     // Stage 4: Temporal Model (3D homography, luma drift, focus breathing/refocus, sheen, grain)
     let mut temporal = TemporalModel::new(&profile);
+    temporal.set_source_fit(source.fit);
+    if gpu.is_some() {
+        temporal.set_camera_viewport(native_w, native_h);
+    }
     // Stage 5: Monotonic Pacer (drift-free 30.000fps)
     let pacer = Pacer::new(init_fps, profile.pacer.clone());
     // Stage 6: Parallel Multi-Slice Explicit AVX2 Encoder
@@ -669,6 +701,7 @@ pub fn run_daemon(
         setup_paired_mic(&profile)
     };
 
+    let (init_ow, init_oh) = source.orig_dims.unwrap_or((source.width, source.height));
     let mut state = RuntimeState {
         pid: std::process::id(),
         profile_id: profile.id.clone(),
@@ -685,7 +718,11 @@ pub fn run_daemon(
         sysfs_root: sysfs_root.to_string_lossy().into_owned(),
         pipewire_modules: pw_modules.clone(),
         source: source_spec.unwrap_or("synthetic://office").to_string(),
-        fit: "cover".to_string(),
+        fit: source.fit.as_str().to_string(),
+        src_width: source.width,
+        src_height: source.height,
+        orig_width: init_ow,
+        orig_height: init_oh,
     };
     let state_json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
     fs::write(state_file_path(), state_json).map_err(|e| format!("write state.json: {e}"))?;
@@ -697,10 +734,11 @@ pub fn run_daemon(
 
     let mut ws = FrameWorkspace::new(native_w, native_h);
 
-    // Bounded 2-frame cushion + recycled buffer pool decouples render jitter from V4L2 QBUF cadence
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<PreparedFrame>(2);
-    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(6);
-    for _ in 0..4 {
+    // Bounded 4-frame cushion + recycled buffer pool absorbs occasional encode/OS spikes
+    // without starving vcam-pacer or causing 100ms delivery stalls.
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<PreparedFrame>(4);
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(8);
+    for _ in 0..6 {
         let _ = free_tx.try_send(Vec::with_capacity((native_w * native_h * 2) as usize));
     }
     let (pacer_cmd_tx, pacer_cmd_rx) = mpsc::channel::<PacerCmd>();
@@ -711,8 +749,8 @@ pub fn run_daemon(
     let mut sim_elapsed_sec = 0.0f64;
 
     // Push immediate prime frame so exclusive_caps=1 readers start immediately,
-    // and pre-fill the 2-frame shock absorber before spawning the pacer thread.
-    for prime_idx in 0..3u32 {
+    // and pre-fill all 4 shock-absorber slots before spawning the pacer thread.
+    for prime_idx in 0..5u32 {
         let src_w = source.width;
         let src_h = source.height;
         let dt_sec = 1.0f32 / cur_fps.max(1) as f32;
@@ -810,6 +848,7 @@ pub fn run_daemon(
                                         (ns % 1_000_000_000) / 1_000,
                                         prime_key,
                                     );
+                                    pacer.record_qbuf_completed();
                                     pacer_written_c.store(sink.frames_written, Ordering::Relaxed);
                                     pacer_drops_c.store(sink.backpressure_drops, Ordering::Relaxed);
                                     0
@@ -853,6 +892,8 @@ pub fn run_daemon(
                         sink.write_frame(&frame.buf, tick.ts_sec, tick.ts_usec, frame.is_key)
                     {
                         eprintln!("[vcam:sink] write error: {e}");
+                    } else {
+                        pacer.record_qbuf_completed();
                     }
                     pacer_written_c.store(sink.frames_written, Ordering::Relaxed);
                     pacer_drops_c.store(sink.backpressure_drops, Ordering::Relaxed);
@@ -886,8 +927,14 @@ pub fn run_daemon(
     let mut stage_gpu_ns_sum = 0u64;
     let mut stage_enc_ns_sum = 0u64;
     let mut render_ns_cnt = 0u64;
+    let mut ae_fps_cand: u32 = cur_fps;
+    let mut ae_fps_hold: u32 = 0;
+    let mut requested_fps: u32 = cur_fps;
+    let mut last_ctrl_seq: u64 = shm.ctrl_seq();
+    let mut fast_preview_frames: u32 = 0;
 
     while !SHUTDOWN_FLAG.load(Ordering::Acquire) {
+        let prev_fps_ipc = cur_fps;
         // 1. Handle any pending synchronous IPC mode/fps/source switch commands
         let _ = drain_ipc_commands(
             &ipc,
@@ -912,6 +959,9 @@ pub fn run_daemon(
             &pacer_cmd_pending,
             &free_rx,
         );
+        if cur_fps != prev_fps_ipc {
+            requested_fps = cur_fps;
+        }
 
         let dt_sec = 1.0f32 / cur_fps.max(1) as f32;
         sim_elapsed_sec += dt_sec as f64;
@@ -966,6 +1016,58 @@ pub fn run_daemon(
             }
         };
 
+        // R3+R4: Wire continuous AE output into the same dynamic-framerate ladder as direct V4L2 writes
+        if temporal.ctrls.exposure_auto == 3 && temporal.ctrls.exposure_dyn_fps {
+            if let Some(m) = profile.modes.iter().find(|m| m.width == cur_w && m.height == cur_h) {
+                let desired_exp = temporal.ae_desired_exposure_units.ceil() as i32;
+                let mut best_fps = 0u32;
+                let mut min_fps = u32::MAX;
+                let fps_list = if cur_pixfmt == crate::profile::FOURCC_YUYV {
+                    m.yuyv_fps.as_ref().unwrap_or(&m.fps)
+                } else {
+                    &m.fps
+                };
+                for &f in fps_list {
+                    if f == 0 || f > requested_fps { continue; }
+                    if f < min_fps { min_fps = f; }
+                    let f_max = crate::pipeline::temporal::max_exposure_units(f);
+                    let req = if f > cur_fps { desired_exp + 15 } else { desired_exp };
+                    if f_max >= req && f > best_fps {
+                        best_fps = f;
+                    }
+                }
+                let target_fps = if best_fps > 0 { best_fps } else if min_fps < u32::MAX { min_fps } else { cur_fps };
+                if target_fps != cur_fps {
+                    if target_fps == ae_fps_cand {
+                        ae_fps_hold = ae_fps_hold.saturating_add(1);
+                    } else {
+                        ae_fps_cand = target_fps;
+                        ae_fps_hold = 1;
+                    }
+                    if ae_fps_hold >= 8 {
+                        ae_fps_hold = 0;
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        pacer_cmd_pending.store(true, Ordering::Release);
+                        let _ = pacer_cmd_tx.send(PacerCmd::SetFps { fps: target_fps, reply: rtx });
+                        let _ = rrx.recv_timeout(Duration::from_millis(500));
+                        cur_fps = target_fps;
+                        shm.set_active_mode(cur_pixfmt, cur_w, cur_h, cur_fps);
+                        source.set_output_fps(cur_fps);
+                        eprintln!(
+                            "[vcam:daemon] AE dynamic fps -> {} fps (desired_exp={})",
+                            cur_fps, desired_exp
+                        );
+                    }
+                } else {
+                    ae_fps_cand = cur_fps;
+                    ae_fps_hold = 0;
+                }
+            }
+        } else {
+            ae_fps_cand = cur_fps;
+            ae_fps_hold = 0;
+        }
+
         let render_ns = (clock_monotonic_ns() - t_render_start).max(0) as u64;
         render_ns_sum += render_ns;
         stage_gpu_ns_sum += stage_gpu_ns;
@@ -982,8 +1084,19 @@ pub fn run_daemon(
             .unwrap_or_else(|_| Vec::with_capacity(ws.encoded.len().max(256 * 1024)));
         std::mem::swap(&mut out_buf, &mut ws.encoded);
 
-        // Update atomic RAM preview (~10 fps) on render thread so vcam-pacer never touches filesystem
-        if produced_frames % 3 == 0 {
+        // Update atomic tmpfs RAM preview: 15fps while user actively drags PTZ/controls, 3fps idle
+        let cur_cseq = shm.ctrl_seq();
+        if cur_cseq != last_ctrl_seq {
+            last_ctrl_seq = cur_cseq;
+            fast_preview_frames = 12;
+        }
+        let emit_preview = if cur_pixfmt == crate::profile::FOURCC_MJPG && fast_preview_frames > 0 {
+            fast_preview_frames -= 1;
+            produced_frames % 2 == 0
+        } else {
+            produced_frames % 10 == 0
+        };
+        if emit_preview {
             if cur_pixfmt == crate::profile::FOURCC_MJPG && !out_buf.is_empty() {
                 write_preview_jpeg(
                     &rt_dir,
@@ -1011,7 +1124,8 @@ pub fn run_daemon(
                 let _ = free_tx.try_send(b);
                 break;
             }
-            if drain_ipc_commands(
+            let prev_fps_w = cur_fps;
+            let switched_w = drain_ipc_commands(
                 &ipc,
                 root,
                 &rt_dir,
@@ -1033,7 +1147,11 @@ pub fn run_daemon(
                 &pacer_cmd_tx,
                 &pacer_cmd_pending,
                 &free_rx,
-            ) {
+            );
+            if cur_fps != prev_fps_w {
+                requested_fps = cur_fps;
+            }
+            if switched_w {
                 let mut b = frame.buf;
                 b.clear();
                 let _ = free_tx.try_send(b);

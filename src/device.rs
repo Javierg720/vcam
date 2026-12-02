@@ -225,53 +225,41 @@ pub fn setup_paired_mic(profile: &DeviceProfile) -> Vec<u32> {
         return loaded;
     }
 
-    let sink_name = format!("vcam_audio_sink_{}", profile.id);
     let src_name = format!("vcam_audio_mic_{}", profile.id);
     // Label shares prefix with display_name + USB VID/PID properties for Chromium groupId pairing.
-    let mic_desc = format!("{} Analog Stereo", profile.display_name);
-
-    let sink_props = format!(
-        "sink_properties=\"device.description='{} Monitor' device.vendor.id='0x{}' device.product.id='0x{}'\"",
-        profile.display_name, profile.vid, profile.pid
+    // Use PipeWire's Audio/Source/Virtual class directly so NO bogus Monitor speaker sink is created.
+    let is_mono = profile.audio_channels == Some(1);
+    let mic_desc = if is_mono {
+        format!("{} Mono", profile.display_name)
+    } else {
+        format!("{} Analog Stereo", profile.display_name)
+    };
+    let channels_arg = if is_mono { "channels=1" } else { "channels=2" };
+    let cmap_arg = if is_mono {
+        "channel_map=mono"
+    } else {
+        "channel_map=front-left,front-right"
+    };
+    let src_props = format!(
+        "sink_properties=\"device.description='{}' device.vendor.id='0x{}' device.product.id='0x{}' device.product.name='{}'\"",
+        mic_desc, profile.vid, profile.pid, profile.model
     );
     if let Ok(out) = Command::new("pactl")
         .args([
             "load-module",
             "module-null-sink",
-            &format!("sink_name={sink_name}"),
+            "media.class=Audio/Source/Virtual",
+            &format!("sink_name={src_name}"),
             "rate=48000",
-            "channels=2",
-            "channel_map=front-left,front-right",
-            &sink_props,
+            channels_arg,
+            cmap_arg,
+            &src_props,
         ])
         .output()
     {
         if out.status.success() {
             if let Ok(id) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
                 loaded.push(id);
-            }
-        }
-    }
-
-    if !loaded.is_empty() {
-        let src_props = format!(
-            "source_properties=\"device.description='{}' device.vendor.id='0x{}' device.product.id='0x{}' device.product.name='{}'\"",
-            mic_desc, profile.vid, profile.pid, profile.model
-        );
-        if let Ok(out) = Command::new("pactl")
-            .args([
-                "load-module",
-                "module-remap-source",
-                &format!("source_name={src_name}"),
-                &format!("master={sink_name}.monitor"),
-                &src_props,
-            ])
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(id) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
-                    loaded.push(id);
-                }
             }
         }
     }

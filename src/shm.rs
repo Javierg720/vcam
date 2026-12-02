@@ -96,6 +96,11 @@ pub struct VcamShm {
     pub num_controls: u32,
     pub _pad_ctrls: u32,
     pub controls: [VcamCtrlEntry; VCAM_MAX_CONTROLS],
+
+    pub studio_pan: AtomicI32,
+    pub studio_tilt: AtomicI32,
+    pub studio_zoom: AtomicI32,
+    pub _pad_ptz: i32,
 }
 
 fn copy_cstr(dst: &mut [u8], s: &str) {
@@ -245,28 +250,61 @@ impl ShmHandle {
         }
         shm.num_formats = nf as u32;
 
-        // Modes
-        let nm = profile.modes.len().min(VCAM_MAX_MODES);
-        shm.num_modes = nm as u32;
-        for (i, m) in profile.modes.iter().take(nm).enumerate() {
-            let mut fmask = 0u32;
-            for f in &m.formats {
-                if f == "MJPG" {
+        // Modes (split per-format entry when yuyv_fps differs from MJPG fps per USB 2.0 UVC descriptor)
+        let mut slot = 0usize;
+        for m in &profile.modes {
+            if slot >= VCAM_MAX_MODES {
+                break;
+            }
+            let has_m = m.formats.iter().any(|f| f == "MJPG");
+            let has_y = m.formats.iter().any(|f| f == "YUYV");
+            if has_m && has_y && m.yuyv_fps.is_some() {
+                let nfps_m = m.fps.len().min(VCAM_MAX_FPS);
+                shm.modes[slot].width = m.width;
+                shm.modes[slot].height = m.height;
+                shm.modes[slot].format_mask = VCAM_FMT_BIT_MJPG;
+                shm.modes[slot].num_fps = nfps_m as u32;
+                for (j, &fps) in m.fps.iter().take(nfps_m).enumerate() {
+                    shm.modes[slot].fps[j] = fps;
+                }
+                slot += 1;
+                if slot < VCAM_MAX_MODES {
+                    let yfps = m.yuyv_fps.as_ref().unwrap();
+                    let nfps_y = yfps.len().min(VCAM_MAX_FPS);
+                    shm.modes[slot].width = m.width;
+                    shm.modes[slot].height = m.height;
+                    shm.modes[slot].format_mask = VCAM_FMT_BIT_YUYV;
+                    shm.modes[slot].num_fps = nfps_y as u32;
+                    for (j, &fps) in yfps.iter().take(nfps_y).enumerate() {
+                        shm.modes[slot].fps[j] = fps;
+                    }
+                    slot += 1;
+                }
+            } else {
+                let mut fmask = 0u32;
+                if has_m {
                     fmask |= VCAM_FMT_BIT_MJPG;
                 }
-                if f == "YUYV" {
+                if has_y {
                     fmask |= VCAM_FMT_BIT_YUYV;
                 }
-            }
-            let nfps = m.fps.len().min(VCAM_MAX_FPS);
-            shm.modes[i].width = m.width;
-            shm.modes[i].height = m.height;
-            shm.modes[i].format_mask = fmask;
-            shm.modes[i].num_fps = nfps as u32;
-            for (j, &fps) in m.fps.iter().take(nfps).enumerate() {
-                shm.modes[i].fps[j] = fps;
+                let fps_src = if !has_m && has_y {
+                    m.yuyv_fps.as_ref().unwrap_or(&m.fps)
+                } else {
+                    &m.fps
+                };
+                let nfps = fps_src.len().min(VCAM_MAX_FPS);
+                shm.modes[slot].width = m.width;
+                shm.modes[slot].height = m.height;
+                shm.modes[slot].format_mask = fmask;
+                shm.modes[slot].num_fps = nfps as u32;
+                for (j, &fps) in fps_src.iter().take(nfps).enumerate() {
+                    shm.modes[slot].fps[j] = fps;
+                }
+                slot += 1;
             }
         }
+        shm.num_modes = slot as u32;
 
         // Controls (sorted ascending by cid for fast binary/linear V4L2_CTRL_FLAG_NEXT_CTRL)
         let mut ctrls = profile.controls.clone();
@@ -296,6 +334,10 @@ impl ShmHandle {
             dst.menu_mask = mmask;
             dst.cur_val.store(c.default, Ordering::Relaxed);
         }
+
+        shm.studio_pan.store(0, Ordering::Relaxed);
+        shm.studio_tilt.store(0, Ordering::Relaxed);
+        shm.studio_zoom.store(100, Ordering::Relaxed);
 
         // Publish magic + active flag with release semantics.
         shm.magic = VCAM_SHM_MAGIC;
@@ -370,9 +412,15 @@ impl ShmHandle {
     pub fn list_controls(&self) -> Vec<ShmCtrlInfo> {
         let s = self.shm();
         let n = (s.num_controls as usize).min(VCAM_MAX_CONTROLS);
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n + 3);
+        let mut has_pan = false;
+        let mut has_tilt = false;
+        let mut has_zoom = false;
         for i in 0..n {
             let c = &s.controls[i];
+            if c.cid == 0x009a_0908 { has_pan = true; }
+            if c.cid == 0x009a_0909 { has_tilt = true; }
+            if c.cid == 0x009a_090d { has_zoom = true; }
             let end = c.name.iter().position(|&b| b == 0).unwrap_or(c.name.len());
             let name = String::from_utf8_lossy(&c.name[..end]).into_owned();
             out.push(ShmCtrlInfo {
@@ -386,6 +434,44 @@ impl ShmHandle {
                 value: c.cur_val.load(Ordering::Acquire),
             });
         }
+        // Surface internal Studio pan/tilt/zoom framing controls to studio.html even when
+        // the active hardware profile (e.g. C505e HD Webcam) exposes zero V4L2 PTZ controls.
+        if !has_pan {
+            out.push(ShmCtrlInfo {
+                cid: 0x009a_0908,
+                ctrl_type: 1,
+                name: "Pan (Studio)".to_string(),
+                min: -36000,
+                max: 36000,
+                step: 1,
+                default: 0,
+                value: s.studio_pan.load(Ordering::Acquire),
+            });
+        }
+        if !has_tilt {
+            out.push(ShmCtrlInfo {
+                cid: 0x009a_0909,
+                ctrl_type: 1,
+                name: "Tilt (Studio)".to_string(),
+                min: -36000,
+                max: 36000,
+                step: 1,
+                default: 0,
+                value: s.studio_tilt.load(Ordering::Acquire),
+            });
+        }
+        if !has_zoom {
+            out.push(ShmCtrlInfo {
+                cid: 0x009a_090d,
+                ctrl_type: 1,
+                name: "Zoom (Studio)".to_string(),
+                min: 100,
+                max: 500,
+                step: 1,
+                default: 100,
+                value: s.studio_zoom.load(Ordering::Acquire),
+            });
+        }
         out
     }
 
@@ -396,17 +482,44 @@ impl ShmHandle {
             if s.controls[i].cid == cid {
                 let c = &s.controls[i];
                 let clamped = val.clamp(c.minimum, c.maximum);
-                let aligned = if c.step > 1 {
-                    c.minimum + ((clamped - c.minimum) / c.step) * c.step
+                // Allow 1-arcsecond sub-step precision for Pan/Tilt when driven by Studio UI
+                // (external V4L2 callers snap via `vcam_preload.c` `snap_ctrl_val`).
+                let is_pt = cid == 0x009a_0908 || cid == 0x009a_0909;
+                let aligned = if c.step > 1 && !is_pt {
+                    (c.minimum + ((clamped - c.minimum + c.step / 2) / c.step) * c.step)
+                        .clamp(c.minimum, c.maximum)
                 } else {
                     clamped
                 };
                 c.cur_val.store(aligned, Ordering::Release);
+                if cid == 0x009a_0908 { s.studio_pan.store(aligned, Ordering::Release); }
+                if cid == 0x009a_0909 { s.studio_tilt.store(aligned, Ordering::Release); }
+                if cid == 0x009a_090d { s.studio_zoom.store(aligned, Ordering::Release); }
                 s.ctrl_seq.fetch_add(1, Ordering::AcqRel);
                 return Ok(aligned);
             }
         }
-        Err(format!("unknown control cid 0x{cid:08x}"))
+        match cid {
+            0x009a_0908 => {
+                let v = val.clamp(-36000, 36000);
+                s.studio_pan.store(v, Ordering::Release);
+                s.ctrl_seq.fetch_add(1, Ordering::AcqRel);
+                Ok(v)
+            }
+            0x009a_0909 => {
+                let v = val.clamp(-36000, 36000);
+                s.studio_tilt.store(v, Ordering::Release);
+                s.ctrl_seq.fetch_add(1, Ordering::AcqRel);
+                Ok(v)
+            }
+            0x009a_090d => {
+                let v = val.clamp(100, 500);
+                s.studio_zoom.store(v, Ordering::Release);
+                s.ctrl_seq.fetch_add(1, Ordering::AcqRel);
+                Ok(v)
+            }
+            _ => Err(format!("unknown control cid 0x{cid:08x}")),
+        }
     }
 
     pub fn reset_controls(&self) -> Vec<ShmCtrlInfo> {
@@ -416,6 +529,9 @@ impl ShmHandle {
             let c = &s.controls[i];
             c.cur_val.store(c.default_value, Ordering::Release);
         }
+        s.studio_pan.store(0, Ordering::Release);
+        s.studio_tilt.store(0, Ordering::Release);
+        s.studio_zoom.store(100, Ordering::Release);
         s.ctrl_seq.fetch_add(1, Ordering::AcqRel);
         self.list_controls()
     }
@@ -441,7 +557,12 @@ impl ShmHandle {
                 return Some(s.controls[i].cur_val.load(Ordering::Acquire));
             }
         }
-        None
+        match cid {
+            0x009a_0908 => Some(s.studio_pan.load(Ordering::Acquire)),
+            0x009a_0909 => Some(s.studio_tilt.load(Ordering::Acquire)),
+            0x009a_090d => Some(s.studio_zoom.load(Ordering::Acquire)),
+            _ => None,
+        }
     }
 
     pub fn write_ctrl_readback(&self, cid: u32, val: i32) {
@@ -507,7 +628,10 @@ pub fn materialize_virtual_sysfs(
     write_attr(&usb_dev.join("manufacturer"), &profile.vendor)?;
     write_attr(&usb_dev.join("product"), &profile.model)?;
     write_attr(&usb_dev.join("serial"), &profile.serial_hex())?;
-    write_attr(&usb_dev.join("bcdDevice"), "0012")?;
+    write_attr(
+        &usb_dev.join("bcdDevice"),
+        profile.bcd_device.as_deref().unwrap_or("0012"),
+    )?;
     write_attr(&usb_dev.join("bDeviceClass"), "ef")?;
     write_attr(&usb_dev.join("bDeviceSubClass"), "02")?;
     write_attr(&usb_dev.join("bDeviceProtocol"), "01")?;

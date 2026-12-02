@@ -89,6 +89,12 @@ struct vcam_shm {
     uint32_t num_controls;
     uint32_t _pad_ctrls;
     struct vcam_ctrl_entry controls[VCAM_MAX_CONTROLS];
+
+    /* Internal Studio framing controls (available even on profiles without UVC PTZ, e.g. C505e) */
+    int32_t  studio_pan;   /* atomic: -36000..+36000 */
+    int32_t  studio_tilt;  /* atomic: -36000..+36000 */
+    int32_t  studio_zoom;  /* atomic: 100..500 */
+    int32_t  _pad_ptz;
 };
 
 struct vcam_ipc_req {

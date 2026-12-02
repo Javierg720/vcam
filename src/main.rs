@@ -53,7 +53,7 @@ fn usage() {
          \x20 ./vcam teardown <profile> [--backend auto|loopback|gadget]\n\
          \x20 ./vcam env\n\
          \x20 ./vcam exec -- <command> [args...]\n\
-         \x20 ./vcam set-source <image|video|synthetic://office> [--fit cover|contain]\n\
+         \x20 ./vcam set-source <image|video|synthetic://office> [--fit cover|original|contain|document]\n\
          \x20 ./vcam ui [--port N]\n\
          \x20 ./vcam probe [profile] [--serve-only] [--port N]\n\
          \x20 ./vcam capture <device> <out.raw> <frames> <width> <height> [MJPG|YUYV]\n\

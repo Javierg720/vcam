@@ -41,6 +41,7 @@ extern "C" {
 pub enum FitMode {
     Document,
     Cover,
+    Original,
     Contain,
 }
 
@@ -48,6 +49,11 @@ impl FitMode {
     pub fn from_str(s: &str) -> Self {
         if s.eq_ignore_ascii_case("cover") {
             Self::Cover
+        } else if s.eq_ignore_ascii_case("original")
+            || s.eq_ignore_ascii_case("1:1")
+            || s.eq_ignore_ascii_case("native")
+        {
+            Self::Original
         } else if s.eq_ignore_ascii_case("contain") {
             Self::Contain
         } else {
@@ -59,11 +65,24 @@ impl FitMode {
         match self {
             Self::Document => "document",
             Self::Cover => "cover",
+            Self::Original => "original",
             Self::Contain => "contain",
         }
     }
 
-    fn ffmpeg_vf(&self, w: u32, h: u32, is_static: bool) -> String {
+    fn ffmpeg_vf(
+        &self,
+        w: u32,
+        h: u32,
+        orig_scaled: Option<(u32, u32)>,
+        is_static: bool,
+    ) -> String {
+        // R9a: strip baked spatial grain from the source without smearing real motion or softening text.
+        let denoise = if is_static {
+            "hqdn3d=1.5:1.0:0:0"
+        } else {
+            "hqdn3d=2.5:1.8:0:0"
+        };
         match self {
             Self::Document => {
                 // Keep document centered at ~65% of visible 1080p frame height with all 4 edges
@@ -72,7 +91,7 @@ impl FitMode {
                     format!(
                         "split[bg][fg];\
                          [bg]scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},gblur=sigma=18[bgf];\
-                         [fg]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,\
+                         [fg]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,{denoise},format=rgba,\
                          geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*min(1,min(X/48,(W-X)/48))*min(1,min(Y/48,(H-Y)/48))'[fgf];\
                          [bgf][fgf]overlay=(W-w)/2:(H-h)/2,format=rgb24"
                     )
@@ -80,16 +99,31 @@ impl FitMode {
                     format!(
                         "split[bg][fg];\
                          [bg]scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},gblur=sigma=18[bgf];\
-                         [fg]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fgf];\
+                         [fg]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,{denoise}[fgf];\
                          [bgf][fgf]overlay=(W-w)/2:(H-h)/2,format=rgb24"
                     )
                 }
             }
-            Self::Cover => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}"
-            ),
+            Self::Cover => {
+                // Preserve the full uncropped aspect ratio & overhang in `w x h` so PTZ homography
+                // can pan/tilt across the entire image/video without hard-cropping edges at decode time.
+                format!("{denoise},scale={w}:{h}:flags=lanczos")
+            }
+            Self::Original => {
+                let (sw, sh) = orig_scaled.unwrap_or((w, h));
+                if sw >= w && sh >= h {
+                    format!("{denoise},scale={w}:{h}:flags=lanczos")
+                } else {
+                    format!(
+                        "split[bg][fg];\
+                         [bg]scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},gblur=sigma=18[bgf];\
+                         [fg]scale={sw}:{sh}:flags=lanczos,{denoise}[fgf];\
+                         [bgf][fgf]overlay=(W-w)/2:(H-h)/2,format=rgb24"
+                    )
+                }
+            }
             Self::Contain => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+                "{denoise},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
             ),
         }
     }
@@ -102,28 +136,108 @@ pub fn is_image_extension(ext: &str) -> bool {
     )
 }
 
-/// Computes the internal source canvas size:
-/// - Always >= 2080x1170 (1920x1080 + 8.3% overscan so ±2° rotation + ±6px shift + corner warp
-///   sample clean high-res pixels without edge clamping)
-/// - Never downscales below the source's intrinsic width or height (up to 4K 3840x2160)
+/// Computes the internal source canvas size matching the profile's native aspect ratio
+/// (`native_w : native_h`, e.g. 4:3 for C505e 1280x960 or 16:9 for C920 1920x1080)
+/// with ~8.5% overscan margin and never downscaling below the source's intrinsic dimensions.
 fn compute_canvas_dims(native_w: u32, native_h: u32, orig: Option<(u32, u32)>) -> (u32, u32) {
-    let min_w = (((native_w as f32 * 1.084).round() as u32).max(2080) + 1) & !1;
-    let min_h = (((native_h as f32 * 1.084).round() as u32).max(1170) + 1) & !1;
+    let nw = native_w.max(320) as u64;
+    let nh = native_h.max(240) as u64;
+    let min_w = (((nw as f64 * 1.085).round() as u32) + 1) & !1;
+    let min_h = (((nh as f64 * 1.085).round() as u32) + 1) & !1;
     let (mut cw, mut ch) = (min_w, min_h);
     if let Some((ow, oh)) = orig {
         cw = cw.max(ow);
         ch = ch.max(oh);
-        // Preserve 16:9 canvas without downscaling either source axis
-        let w_for_h = ((ch as u64 * 16 + 8) / 9) as u32;
+        // Preserve native camera aspect ratio (nw : nh) without downscaling either source axis
+        let w_for_h = ((ch as u64 * nw + nh / 2) / nh) as u32;
         if w_for_h > cw {
             cw = w_for_h;
         } else {
-            ch = (((cw as u64 * 9 + 8) / 16) as u32).max(ch);
+            ch = (((cw as u64 * nh + nw / 2) / nw) as u32).max(ch);
         }
     }
-    cw = (cw.min(3840) + 1) & !1;
-    ch = (ch.min(2160) + 1) & !1;
+    let max_w = 3840u32;
+    let max_h = (((max_w as u64 * nh + nw / 2) / nw) as u32).min(2880);
+    if cw > max_w || ch > max_h {
+        let s = (max_w as f64 / cw as f64).min(max_h as f64 / ch as f64);
+        cw = (cw as f64 * s).round() as u32;
+        ch = (ch as f64 * s).round() as u32;
+    }
+    cw = (cw.max(64) + 1) & !1;
+    ch = (ch.max(64) + 1) & !1;
     (cw, ch)
+}
+
+/// Computes `(canvas_w, canvas_h, orig_scaled)` for `FitMode`, preserving uncropped overhang
+/// in `Cover` and 1:1 native pixel scale in `Original` so oversized and non-native-aspect media can pan freely.
+fn compute_canvas_for_fit(
+    native_w: u32,
+    native_h: u32,
+    orig: Option<(u32, u32)>,
+    fit: FitMode,
+    is_static: bool,
+) -> (u32, u32, Option<(u32, u32)>) {
+    let nw = (native_w.max(320) + 1) & !1;
+    let nh = (native_h.max(240) + 1) & !1;
+    let min_w = (((nw as f64 * 1.085).round() as u32) + 1) & !1;
+    let min_h = (((nh as f64 * 1.085).round() as u32) + 1) & !1;
+
+    match fit {
+        FitMode::Cover => {
+            if let Some((ow, oh)) = orig {
+                if is_static {
+                    let s_up = (min_w as f64 / ow as f64)
+                        .max(min_h as f64 / oh as f64)
+                        .max(1.0);
+                    let s_cap = (4096.0 / (ow as f64 * s_up))
+                        .min(4096.0 / (oh as f64 * s_up))
+                        .min(1.0);
+                    let s = s_up * s_cap;
+                    let cw = (((ow as f64 * s).round() as u32).max(16) + 1) & !1;
+                    let ch = (((oh as f64 * s).round() as u32).max(16) + 1) & !1;
+                    return (cw, ch, Some((cw, ch)));
+                } else {
+                    let budget = (nw as f64 * nh as f64).max(1280.0 * 960.0);
+                    let s_area = (budget / ((ow as f64) * (oh as f64))).sqrt();
+                    let s_cap = (2560.0 / (ow as f64 * s_area))
+                        .min(2560.0 / (oh as f64 * s_area))
+                        .min(1.0);
+                    let s = s_area * s_cap;
+                    let cw = (((ow as f64 * s).round() as u32).max(64) + 1) & !1;
+                    let ch = (((oh as f64 * s).round() as u32).max(64) + 1) & !1;
+                    return (cw, ch, Some((cw, ch)));
+                }
+            }
+            if is_static {
+                (min_w, min_h, None)
+            } else {
+                (nw, nh, None)
+            }
+        }
+        FitMode::Original => {
+            if let Some((ow, oh)) = orig {
+                let max_dim = if is_static { 4096.0 } else { 2560.0 };
+                let s = (max_dim / (ow.max(oh) as f64)).min(1.0);
+                let sw = (((ow as f64 * s).round() as u32).max(16) + 1) & !1;
+                let sh = (((oh as f64 * s).round() as u32).max(16) + 1) & !1;
+                let floor_w = if is_static { min_w } else { nw };
+                let floor_h = if is_static { min_h } else { nh };
+                let cw = sw.max(floor_w);
+                let ch = sh.max(floor_h);
+                return (cw, ch, Some((sw, sh)));
+            }
+            let (cw, ch) = compute_canvas_dims(native_w, native_h, None);
+            (cw, ch, None)
+        }
+        FitMode::Document | FitMode::Contain => {
+            if is_static {
+                let (cw, ch) = compute_canvas_dims(native_w, native_h, orig);
+                (cw, ch, orig)
+            } else {
+                (nw, nh, orig)
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -143,6 +257,8 @@ enum SourceBackend {
         phase_acc: f64,
         last_index: u64,
         current: Vec<u8>,
+        ram_ready: Option<Arc<Mutex<Option<Vec<Vec<u8>>>>>>,
+        ram_frames: Option<Vec<Vec<u8>>>,
         _worker: Option<JoinHandle<()>>,
     },
     LiveLatest {
@@ -163,22 +279,37 @@ enum SourceBackend {
 
 struct RingState {
     frames: VecDeque<(u64, Vec<u8>)>,
+    recycle: Vec<Vec<u8>>,
     eof: bool,
 }
 
 pub struct FrameSource {
     pub width: u32,
     pub height: u32,
+    pub fit: FitMode,
+    pub orig_dims: Option<(u32, u32)>,
     content_gen: u64,
     backend: SourceBackend,
 }
 
 impl FrameSource {
     fn from_backend(width: u32, height: u32, backend: SourceBackend) -> Self {
+        Self::from_backend_meta(width, height, FitMode::Cover, None, backend)
+    }
+
+    fn from_backend_meta(
+        width: u32,
+        height: u32,
+        fit: FitMode,
+        orig_dims: Option<(u32, u32)>,
+        backend: SourceBackend,
+    ) -> Self {
         let gen = NEXT_SRC_EPOCH.fetch_add(1_000_000, Ordering::Relaxed);
         Self {
             width,
             height,
+            fit,
+            orig_dims,
             content_gen: gen,
             backend,
         }
@@ -244,8 +375,9 @@ impl FrameSource {
         fit: FitMode,
     ) -> Result<Self, String> {
         let orig_dims = probe_media_dims(path);
-        let (canvas_w, canvas_h) = compute_canvas_dims(native_w, native_h, orig_dims);
-        let vf = fit.ffmpeg_vf(canvas_w, canvas_h, true);
+        let (canvas_w, canvas_h, orig_scaled) =
+            compute_canvas_for_fit(native_w, native_h, orig_dims, fit, true);
+        let vf = fit.ffmpeg_vf(canvas_w, canvas_h, orig_scaled, true);
         let output = Command::new("ffmpeg")
             .env("VCAM_INTERNAL_RAW", "1")
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
@@ -290,9 +422,11 @@ impl FrameSource {
             canvas_h,
             fit.as_str()
         );
-        Ok(Self::from_backend(
+        Ok(Self::from_backend_meta(
             canvas_w,
             canvas_h,
+            fit,
+            orig_dims,
             SourceBackend::StaticImage { rgb },
         ))
     }
@@ -327,13 +461,35 @@ impl FrameSource {
         match &mut self.backend {
             SourceBackend::PrefetchRing {
                 ring,
+                stop,
                 src_fps,
                 out_fps,
                 phase_acc,
                 last_index,
                 current,
+                ram_ready,
+                ram_frames,
                 ..
             } => {
+                if ram_frames.is_none() {
+                    if let Some(ref rr) = ram_ready {
+                        if let Ok(mut guard) = rr.try_lock() {
+                            if let Some(frames) = guard.take() {
+                                if !frames.is_empty() {
+                                    *ram_frames = Some(frames);
+                                    // Stop background ffmpeg stream decoder now that denoised loop is resident
+                                    stop.store(true, Ordering::Release);
+                                    ring.1.notify_all();
+                                    let _ = ring.0.lock().map(|mut st| {
+                                        st.frames.clear();
+                                        st.recycle.clear();
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let target_idx = if *last_index == u64::MAX {
                     *phase_acc = 0.0;
                     0
@@ -342,6 +498,15 @@ impl FrameSource {
                     *phase_acc += *src_fps / (*out_fps).max(1.0);
                     phase_acc.floor() as u64
                 };
+
+                if let Some(ref frames) = ram_frames {
+                    if target_idx != *last_index {
+                        *last_index = target_idx;
+                        *gen_ref = gen_ref.wrapping_add(1);
+                    }
+                    let slot = (target_idx as usize) % frames.len();
+                    return (frames[slot].as_slice(), *gen_ref);
+                }
 
                 if target_idx > *last_index || *last_index == u64::MAX {
                     let (lock, cvar) = &**ring;
@@ -357,8 +522,11 @@ impl FrameSource {
                     }
                     while let Some(&(idx, _)) = st.frames.front() {
                         if *last_index == u64::MAX || idx <= target_idx {
-                            let (popped_idx, data) = st.frames.pop_front().unwrap();
-                            *current = data;
+                            let (popped_idx, mut data) = st.frames.pop_front().unwrap();
+                            std::mem::swap(current, &mut data);
+                            if data.len() == current.len() && st.recycle.len() < 20 {
+                                st.recycle.push(data);
+                            }
                             *last_index = popped_idx;
                             *gen_ref = gen_ref.wrapping_add(1);
                             cvar.notify_all();
@@ -480,6 +648,7 @@ impl FrameSource {
         let ring = Arc::new((
             Mutex::new(RingState {
                 frames: VecDeque::with_capacity(16),
+                recycle: Vec::with_capacity(20),
                 eof: false,
             }),
             Condvar::new(),
@@ -542,6 +711,8 @@ impl FrameSource {
                 phase_acc: 0.0,
                 last_index: u64::MAX,
                 current: vec![128u8; (canvas_w * canvas_h * 3) as usize],
+                ram_ready: None,
+                ram_frames: None,
                 _worker: Some(worker),
             },
         ))
@@ -558,6 +729,7 @@ impl FrameSource {
         let ring = Arc::new((
             Mutex::new(RingState {
                 frames: VecDeque::with_capacity(16),
+                recycle: Vec::with_capacity(20),
                 eof: false,
             }),
             Condvar::new(),
@@ -604,6 +776,8 @@ impl FrameSource {
                 phase_acc: 0.0,
                 last_index: u64::MAX,
                 current: vec![128u8; canvas_bytes],
+                ram_ready: None,
+                ram_frames: None,
                 _worker: Some(worker),
             },
         ))
@@ -624,12 +798,46 @@ impl FrameSource {
             ));
         }
         let orig_dims = probe_media_dims(path);
-        let (canvas_w, canvas_h) = compute_canvas_dims(native_w, native_h, orig_dims);
+        // Preserve uncropped aspect overhang in Cover and 1:1 pixels in Original while capping
+        // video loop footprint (~2.1 MP in Cover) so RAM loop cache + 30fps GPU upload stay <9ms/frame.
+        let (canvas_w, canvas_h, orig_scaled) =
+            compute_canvas_for_fit(native_w, native_h, orig_dims, fit, false);
         let src_fps = probed_fps.unwrap_or(default_fps as f64);
-        let path_buf: PathBuf = path.to_path_buf();
+        let raw_path_buf: PathBuf = path.to_path_buf();
+        let clean_slot: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(
+            lookup_cached_clean_loop(&raw_path_buf, canvas_w, canvas_h, orig_scaled, fit),
+        ));
+        let ram_ready: Arc<Mutex<Option<Vec<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+        {
+            let p_bg = raw_path_buf.clone();
+            let slot_bg = clean_slot.clone();
+            let ram_bg = ram_ready.clone();
+            let _ = thread::Builder::new()
+                .name("vcam-src-preclean".into())
+                .spawn(move || {
+                    let cp_opt = slot_bg
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .or_else(|| {
+                            prepare_clean_video_loop(&p_bg, canvas_w, canvas_h, orig_scaled, fit)
+                        });
+                    if let Some(cp) = cp_opt {
+                        *slot_bg.lock().unwrap() = Some(cp.clone());
+                        if (canvas_w as u64) * (canvas_h as u64) <= 2_600_000 {
+                            if let Some(frames) =
+                                decode_ram_loop_frames(&cp, canvas_w, canvas_h, 96)
+                            {
+                                *ram_bg.lock().unwrap() = Some(frames);
+                            }
+                        }
+                    }
+                });
+        }
         let ring = Arc::new((
             Mutex::new(RingState {
                 frames: VecDeque::with_capacity(16),
+                recycle: Vec::with_capacity(20),
                 eof: false,
             }),
             Condvar::new(),
@@ -640,7 +848,7 @@ impl FrameSource {
         let frame_bytes = (canvas_w * canvas_h * 3) as usize;
 
         eprintln!(
-            "[vcam:source] opened video {} (orig={:?} @{:.3}fps -> canvas={}x{}, lanczos, fit={})",
+            "[vcam:source] opened video {} (orig={:?} @{:.3}fps -> canvas={}x{}, fit={})",
             path.display(),
             orig_dims,
             src_fps,
@@ -654,7 +862,17 @@ impl FrameSource {
             .spawn(move || {
                 let mut frame_idx = 0u64;
                 while !stop_w.load(Ordering::Relaxed) {
-                    let mut child = match spawn_ffmpeg_decoder(&path_buf, canvas_w, canvas_h, fit) {
+                    let pre_opt = clean_slot.lock().unwrap().clone();
+                    let use_pre = pre_opt.is_some();
+                    let active_p = pre_opt.unwrap_or_else(|| raw_path_buf.clone());
+                    let mut child = match spawn_ffmpeg_decoder(
+                        &active_p,
+                        canvas_w,
+                        canvas_h,
+                        orig_scaled,
+                        fit,
+                        use_pre,
+                    ) {
                         Ok(c) => c,
                         Err(e) => {
                             eprintln!("[vcam:source] decoder spawn error: {e}");
@@ -663,7 +881,17 @@ impl FrameSource {
                     };
                     if let Some(mut stdout) = child.stdout.take() {
                         while !stop_w.load(Ordering::Relaxed) {
-                            let mut buf = vec![0u8; frame_bytes];
+                            // Switch over cleanly as soon as background R9a pre-clean cache finishes
+                            if !use_pre && clean_slot.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let mut buf = {
+                                let mut st = ring_w.0.lock().unwrap();
+                                st.recycle.pop().unwrap_or_else(|| vec![0u8; frame_bytes])
+                            };
+                            if buf.len() != frame_bytes {
+                                buf.resize(frame_bytes, 0);
+                            }
                             if stdout.read_exact(&mut buf).is_err() {
                                 break;
                             }
@@ -679,9 +907,11 @@ impl FrameSource {
             })
             .map_err(|e| format!("spawn decoder thread: {e}"))?;
 
-        Ok(Self::from_backend(
+        Ok(Self::from_backend_meta(
             canvas_w,
             canvas_h,
+            fit,
+            orig_dims,
             SourceBackend::PrefetchRing {
                 ring,
                 stop,
@@ -690,6 +920,8 @@ impl FrameSource {
                 phase_acc: 0.0,
                 last_index: u64::MAX,
                 current: vec![128u8; frame_bytes],
+                ram_ready: Some(ram_ready),
+                ram_frames: None,
                 _worker: Some(worker),
             },
         ))
@@ -844,34 +1076,177 @@ fn push_ring(ring: &Arc<(Mutex<RingState>, Condvar)>, stop: &AtomicBool, idx: u6
     cvar.notify_all();
 }
 
+fn clean_loop_cache_path(
+    path: &Path,
+    width: u32,
+    height: u32,
+    orig_scaled: Option<(u32, u32)>,
+    fit: FitMode,
+) -> Option<PathBuf> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().hash(&mut h);
+    meta.len().hash(&mut h);
+    mtime_ns.hash(&mut h);
+    width.hash(&mut h);
+    height.hash(&mut h);
+    orig_scaled.hash(&mut h);
+    fit.as_str().hash(&mut h);
+    "r9a_hqdn3d_2.5_1.8_uncropped_v2".hash(&mut h);
+    let key = h.finish();
+    let cache_dir = std::env::temp_dir().join("vcam_loop_cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    Some(cache_dir.join(format!("clean_{key:016x}.mp4")))
+}
+
+fn lookup_cached_clean_loop(
+    path: &Path,
+    width: u32,
+    height: u32,
+    orig_scaled: Option<(u32, u32)>,
+    fit: FitMode,
+) -> Option<PathBuf> {
+    let out_path = clean_loop_cache_path(path, width, height, orig_scaled, fit)?;
+    if out_path.is_file() && std::fs::metadata(&out_path).map(|m| m.len() > 1024).unwrap_or(false) {
+        Some(out_path)
+    } else {
+        None
+    }
+}
+
+fn prepare_clean_video_loop(
+    path: &Path,
+    width: u32,
+    height: u32,
+    orig_scaled: Option<(u32, u32)>,
+    fit: FitMode,
+) -> Option<PathBuf> {
+    if let Some(existing) = lookup_cached_clean_loop(path, width, height, orig_scaled, fit) {
+        return Some(existing);
+    }
+    let dur_out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    let dur: f64 = String::from_utf8_lossy(&dur_out.stdout).trim().parse().ok()?;
+    if !(0.05..=30.0).contains(&dur) {
+        return None;
+    }
+
+    let out_path = clean_loop_cache_path(path, width, height, orig_scaled, fit)?;
+    let vf = fit.ffmpeg_vf(width, height, orig_scaled, false);
+    let tmp_path = out_path.with_extension(format!("{}.tmp.mp4", std::process::id()));
+    let status = Command::new("ffmpeg")
+        .env("VCAM_INTERNAL_RAW", "1")
+        .args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args([
+            "-an",
+            "-vf",
+            &vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "fastdecode",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&tmp_path)
+        .status()
+        .ok()?;
+    if status.success() && std::fs::rename(&tmp_path, &out_path).is_ok() {
+        Some(out_path)
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+        None
+    }
+}
+
+fn decode_ram_loop_frames(
+    clean_path: &Path,
+    width: u32,
+    height: u32,
+    max_frames: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let mut child = Command::new("ffmpeg")
+        .env("VCAM_INTERNAL_RAW", "1")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2", "-i"])
+        .arg(clean_path)
+        .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let frame_bytes = (width * height * 3) as usize;
+    let mut frames = Vec::new();
+    loop {
+        let mut buf = vec![0u8; frame_bytes];
+        if stdout.read_exact(&mut buf).is_err() {
+            break;
+        }
+        if frames.len() >= max_frames {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        frames.push(buf);
+    }
+    let _ = child.wait();
+    if frames.is_empty() {
+        None
+    } else {
+        Some(frames)
+    }
+}
+
 fn spawn_ffmpeg_decoder(
     path: &Path,
     width: u32,
     height: u32,
+    orig_scaled: Option<(u32, u32)>,
     fit: FitMode,
+    precleaned: bool,
 ) -> Result<Child, String> {
-    let vf = fit.ffmpeg_vf(width, height, false);
-    Command::new("ffmpeg")
-        .env("VCAM_INTERNAL_RAW", "1")
+    let mut cmd = Command::new("ffmpeg");
+    cmd.env("VCAM_INTERNAL_RAW", "1")
         .args([
             "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "2",
             "-stream_loop",
             "-1",
             "-i",
         ])
-        .arg(path)
-        .args([
-            "-vf",
-            &vf,
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
+        .arg(path);
+    if !precleaned {
+        let vf = fit.ffmpeg_vf(width, height, orig_scaled, false);
+        cmd.args(["-filter_threads", "2", "-vf", &vf]);
+    }
+    cmd.args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -905,19 +1280,38 @@ fn probe_media_dims(path: &Path) -> Option<(u32, u32)> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height",
+            "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
             "-of",
-            "csv=p=0:s=x",
+            "default=noprint_wrappers=1",
         ])
         .arg(path)
         .output()
         .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let (ws, hs) = s.split_once('x')?;
-    let w: u32 = ws.trim().parse().ok()?;
-    let h: u32 = hs.trim().parse().ok()?;
-    if w >= 16 && h >= 16 {
-        Some((w, h))
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+    let mut rot_deg: i32 = 0;
+    for line in s.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "width" => w = v.trim().parse::<u32>().ok(),
+            "height" => h = v.trim().parse::<u32>().ok(),
+            "rotation" | "TAG:rotate" => {
+                if let Ok(rf) = v.trim().parse::<f64>() {
+                    rot_deg = rf.round() as i32;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut ww, mut hh) = (w?, h?);
+    if rot_deg.abs() % 180 == 90 {
+        std::mem::swap(&mut ww, &mut hh);
+    }
+    if ww >= 16 && hh >= 16 {
+        Some((ww, hh))
     } else {
         None
     }

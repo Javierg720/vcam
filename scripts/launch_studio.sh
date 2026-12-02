@@ -12,7 +12,7 @@ set -euo pipefail
 REPO_ROOT="/home/user/vcam"
 VCAM="$REPO_ROOT/vcam"
 SHIM_SO="$REPO_ROOT/lib/libvcam_v4l2.so"
-PROFILE="logitech_c920"
+PROFILE="c505e_hd_webcam"
 RT_DIR="${XDG_RUNTIME_DIR:-/tmp/vcam-$(id -u)}/vcam"
 UI_PID_FILE="$RT_DIR/ui.pid"
 UI_PORT_FILE="$RT_DIR/ui.port"

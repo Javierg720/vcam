@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 VCAM="$REPO_ROOT/vcam"
-PROFILE="${1:-logitech_c920}"
+PROFILE="${1:-c505e_hd_webcam}"
 
 STARTED_HERE=0
 cleanup() {

@@ -105,6 +105,13 @@
     border-radius: 10px;
     overflow: hidden;
     border: 1px solid var(--border);
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+  }
+  .video-wrap.dragging {
+    cursor: grabbing;
+    border-color: var(--accent);
   }
   img#preview {
     width: 100%;
@@ -112,6 +119,9 @@
     object-fit: contain;
     display: block;
     background: #000;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-drag: none;
   }
   .video-badge {
     position: absolute;
@@ -125,6 +135,50 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
     color: var(--text);
+    pointer-events: none;
+  }
+  .ptz-hud {
+    position: absolute;
+    right: 10px;
+    top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(12, 14, 18, 0.80);
+    backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.14);
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--text);
+  }
+  .ptz-hud button {
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--accent);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    border-radius: 4px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ptz-hud button:hover {
+    background: var(--accent);
+    color: #06131c;
+  }
+  .ptz-hint {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    background: rgba(12, 14, 18, 0.72);
+    backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.10);
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    pointer-events: none;
   }
 
   /* Dropzone */
@@ -317,9 +371,14 @@
       <span>Live Virtual Webcam Output</span>
       <span id="active-source-label" style="font-family:monospace; text-transform:none; color:var(--text);"></span>
     </div>
-    <div class="video-wrap">
-      <img id="preview" alt="Live Virtual Webcam Preview">
+    <div class="video-wrap" id="preview-wrap" title="Drag to pan · Scroll wheel to zoom · Double-click to center">
+      <img id="preview" draggable="false" alt="Live Virtual Webcam Preview">
+      <div class="ptz-hud">
+        <span id="ptz-readout">1.00× · Pan 0% · Tilt 0%</span>
+        <button type="button" id="reset-ptz-btn" title="Center pan/tilt and reset zoom to 1.00×">Center</button>
+      </div>
       <div class="video-badge" id="stream-badge">Connecting to preview...</div>
+      <div class="ptz-hint" id="ptz-hint">Drag to pan · Scroll to zoom</div>
     </div>
 
     <div class="card-title" style="margin-top:4px;">
@@ -348,11 +407,15 @@
       <div class="progress-text" id="progress-text">Uploading...</div>
     </div>
 
-    <div class="card-title" style="margin-top:2px;"><span>Framing Mode</span></div>
-    <div class="row">
-      <button class="btn active" id="fit-document" style="flex:1">Document (65%)</button>
-      <button class="btn" id="fit-cover" style="flex:1">Fill 16:9 (Cover)</button>
-      <button class="btn" id="fit-contain" style="flex:1">Fit Whole (Contain)</button>
+    <div class="card-title" style="margin-top:2px;">
+      <span>Framing Mode</span>
+      <span id="framing-dims-label" style="font-size:11px; font-family:monospace; text-transform:none; color:var(--muted);"></span>
+    </div>
+    <div class="row" style="flex-wrap:wrap;">
+      <button class="btn active" id="fit-document" style="flex:1; min-width:115px;">Document (65%)</button>
+      <button class="btn" id="fit-cover" style="flex:1; min-width:115px;">Fill Camera (Cover)</button>
+      <button class="btn" id="fit-original" style="flex:1; min-width:115px;">Actual Size (1:1)</button>
+      <button class="btn" id="fit-contain" style="flex:1; min-width:115px;">Fit Whole (Contain)</button>
     </div>
 
     <div class="card-title" style="margin-top:4px;"><span>Or Load Local File Path</span></div>
@@ -373,8 +436,13 @@
 
 <script>
 (function () {
+  const previewWrap = document.getElementById("preview-wrap");
   const previewEl = document.getElementById("preview");
   const streamBadge = document.getElementById("stream-badge");
+  const ptzReadout = document.getElementById("ptz-readout");
+  const ptzHint = document.getElementById("ptz-hint");
+  const resetPtzBtn = document.getElementById("reset-ptz-btn");
+  const framingDimsLabel = document.getElementById("framing-dims-label");
   const deviceMeta = document.getElementById("device-meta");
   const activeSourceLabel = document.getElementById("active-source-label");
   const dropzone = document.getElementById("dropzone");
@@ -386,15 +454,22 @@
   const controlsGrid = document.getElementById("controls-grid");
   const fitDocBtn = document.getElementById("fit-document");
   const fitCoverBtn = document.getElementById("fit-cover");
+  const fitOrigBtn = document.getElementById("fit-original");
   const fitContainBtn = document.getElementById("fit-contain");
   const localPathInput = document.getElementById("local-path-input");
   const powerBtn = document.getElementById("power-btn");
   const liveDot = document.getElementById("live-dot");
   const toastEl = document.getElementById("toast");
 
+  const CID_PAN = 0x009a0908;
+  const CID_TILT = 0x009a0909;
+  const CID_ZOOM = 0x009a090d;
+
   let currentState = null;
   let currentFit = "document";
   let toastTimer = null;
+  const ptzState = { pan: 0, tilt: 0, zoom: 100 };
+  const sliderWidgets = new Map(); // cid -> { input, valSpan, fmt }
 
   function showToast(msg, kind = "ok") {
     toastEl.textContent = msg;
@@ -415,16 +490,85 @@
     return parts[parts.length - 1] || src;
   }
 
+  function getViewportGeometry() {
+    const zoom = Math.max(1.0, Math.min(5.0, (ptzState.zoom || 100) / 100));
+    const st = currentState || {};
+    const ow = st.mode_width || 1920;
+    const oh = st.mode_height || 1080;
+    const sw = st.src_width || ow;
+    const sh = st.src_height || oh;
+    const srcAspect = sw / Math.max(1, sh);
+    const outAspect = ow / Math.max(1, oh);
+    const overscanScale = 1.0 - 0.085;
+    let baseX, baseY;
+    if (currentFit === "original") {
+      const fx = Math.min(1.0, ow / Math.max(1, sw));
+      const fy = Math.min(1.0, oh / Math.max(1, sh));
+      const s = Math.min(1.0, overscanScale / fx, overscanScale / fy);
+      baseX = fx * s;
+      baseY = fy * s;
+    } else {
+      const fx = Math.min(1.0, outAspect / srcAspect);
+      const fy = Math.min(1.0, srcAspect / outAspect);
+      baseX = fx * overscanScale;
+      baseY = fy * overscanScale;
+    }
+    const cropX = Math.max(0.02, Math.min(0.985, baseX / zoom));
+    const cropY = Math.max(0.02, Math.min(0.985, baseY / zoom));
+    const maxPan = Math.max(0.04, 0.990 - cropX);
+    const maxTilt = Math.max(0.04, 0.990 - cropY);
+    return { cropX, cropY, maxPan, maxTilt, zoom, sw, sh, ow, oh };
+  }
+
+  function updatePtzHud() {
+    const zStr = (ptzState.zoom / 100).toFixed(2) + "×";
+    const pPct = Math.round((ptzState.pan / 36000) * 100);
+    const tPct = Math.round((ptzState.tilt / 36000) * 100);
+    const pStr = (pPct > 0 ? "+" : "") + pPct + "%";
+    const tStr = (tPct > 0 ? "+" : "") + tPct + "%";
+    ptzReadout.textContent = `${zStr} · Pan ${pStr} · Tilt ${tStr}`;
+
+    const st = currentState || {};
+    const origW = st.orig_width || st.src_width || 0;
+    const origH = st.orig_height || st.src_height || 0;
+    const camW = st.mode_width || 1920;
+    const camH = st.mode_height || 1080;
+    if (origW > 0 && origH > 0) {
+      framingDimsLabel.textContent = `Source ${origW}×${origH} → Cam ${camW}×${camH}`;
+    } else {
+      framingDimsLabel.textContent = "";
+    }
+
+    const g = getViewportGeometry();
+    const hasOverhang = g.maxPan > 0.10 || g.maxTilt > 0.10;
+    if (ptzState.zoom > 100 || hasOverhang) {
+      ptzHint.textContent = "Drag preview to pan · Scroll to zoom · Double-click to center";
+    } else if (origW > camW || origH > camH) {
+      ptzHint.textContent = "Drag to pan · Scroll to zoom · Or choose Fill / 1:1 for full overhang";
+    } else {
+      ptzHint.textContent = "Drag to pan · Scroll wheel to zoom in";
+    }
+  }
+
+  function syncSliderWidget(cid, val) {
+    const w = sliderWidgets.get(cid);
+    if (!w) return;
+    w.input.value = String(val);
+    w.valSpan.textContent = w.fmt ? w.fmt(val) : String(val);
+  }
+
   function updateFitButtons(fit) {
-    currentFit = (fit === "cover" || fit === "contain") ? fit : "document";
+    currentFit = (fit === "cover" || fit === "original" || fit === "contain") ? fit : "document";
     fitDocBtn.classList.toggle("active", currentFit === "document");
     fitCoverBtn.classList.toggle("active", currentFit === "cover");
+    fitOrigBtn.classList.toggle("active", currentFit === "original");
     fitContainBtn.classList.toggle("active", currentFit === "contain");
+    updatePtzHud();
   }
 
   function renderState(st) {
     currentState = st;
-    updateFitButtons(st.fit || "cover");
+    updateFitButtons(st.fit || "document");
     const isRunning = st.running !== false;
     liveDot.style.background = isRunning ? "var(--ok)" : "var(--danger)";
     liveDot.style.boxShadow = isRunning ? "0 0 10px rgba(52,211,153,0.7)" : "none";
@@ -507,6 +651,7 @@
       }
       showToast("Webcam now displaying: " + shortName(data.source), "ok");
       await refreshState();
+      await loadControlsUI();
     } catch (e) {
       showToast("Request failed: " + e.message, "err");
     }
@@ -548,6 +693,7 @@
       if (xhr.status === 200 && data.ok) {
         showToast(`Live on webcam: ${file.name}`, "ok");
         await refreshState();
+        await loadControlsUI();
       } else {
         showToast("Upload failed: " + (data.error || xhr.statusText), "err");
       }
@@ -559,7 +705,15 @@
     xhr.send(file);
   }
 
+  const fmtSignedPct = (maxAbs) => (v) => {
+    const p = Math.round((v / maxAbs) * 100);
+    return (p > 0 ? "+" : "") + p + "%";
+  };
+
   const SLIDER_SPECS = [
+    { cid: CID_ZOOM, label: "Zoom", stepOverride: 1, fmt: (v) => (v / 100).toFixed(2) + "×" },
+    { cid: CID_PAN, label: "Pan (Left ↔ Right)", stepOverride: 1, fmt: fmtSignedPct(36000) },
+    { cid: CID_TILT, label: "Tilt (Down ↔ Up)", stepOverride: 1, fmt: fmtSignedPct(36000) },
     { cid: 0x00980900, label: "Brightness" },
     { cid: 0x00980901, label: "Contrast" },
     { cid: 0x00980902, label: "Saturation" },
@@ -567,14 +721,62 @@
     { cid: 0x00980913, label: "Gain" },
     { cid: 0x0098091a, label: "White Balance (K)", pre: { cid: 0x0098090c, value: 0 } },
     { cid: 0x009a0902, label: "Exposure Time", pre: { cid: 0x009a0901, value: 1 } },
-    { cid: 0x009a090a, label: "Focus", pre: { cid: 0x009a090c, value: 0 } },
-    { cid: 0x009a090d, label: "Zoom" }
+    { cid: 0x009a090a, label: "Focus", pre: { cid: 0x009a090c, value: 0 } }
   ];
+
+  const pendingSliderTimers = new Set();
+  let ctrlAbort = new AbortController();
+  let ptzDirty = false;
+  let ptzSending = false;
+
+  async function flushPtzUpdates() {
+    if (ptzSending || !ptzDirty) return;
+    ptzSending = true;
+    while (ptzDirty) {
+      ptzDirty = false;
+      const snap = [
+        { cid: CID_PAN, value: Math.round(ptzState.pan) },
+        { cid: CID_TILT, value: Math.round(ptzState.tilt) },
+        { cid: CID_ZOOM, value: Math.round(ptzState.zoom) }
+      ];
+      try {
+        await fetch("/api/control", {
+          method: "POST",
+          cache: "no-store",
+          signal: ctrlAbort.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ updates: snap })
+        });
+      } catch (_) {
+        break;
+      }
+    }
+    ptzSending = false;
+  }
+
+  function schedulePtzSend() {
+    ptzDirty = true;
+    flushPtzUpdates();
+  }
+
+  function cancelPendingControlUpdates() {
+    for (const id of pendingSliderTimers) clearTimeout(id);
+    pendingSliderTimers.clear();
+    ptzDirty = false;
+    ctrlAbort.abort();
+    ctrlAbort = new AbortController();
+  }
 
   function renderControlsList(controls) {
     controlsGrid.innerHTML = "";
+    sliderWidgets.clear();
     const byCid = new Map((controls || []).map(c => [c.cid, c]));
     let rendered = 0;
+
+    if (byCid.has(CID_PAN)) ptzState.pan = byCid.get(CID_PAN).value;
+    if (byCid.has(CID_TILT)) ptzState.tilt = byCid.get(CID_TILT).value;
+    if (byCid.has(CID_ZOOM)) ptzState.zoom = byCid.get(CID_ZOOM).value;
+    updatePtzHud();
 
     for (const sp of SLIDER_SPECS) {
       const c = byCid.get(sp.cid);
@@ -589,7 +791,7 @@
       const nameSpan = document.createElement("span");
       nameSpan.textContent = sp.label;
       const valSpan = document.createElement("span");
-      valSpan.textContent = String(c.value);
+      valSpan.textContent = sp.fmt ? sp.fmt(c.value) : String(c.value);
       lbl.appendChild(nameSpan);
       lbl.appendChild(valSpan);
 
@@ -597,25 +799,43 @@
       input.type = "range";
       input.min = c.min;
       input.max = c.max;
-      input.step = c.step || 1;
+      input.step = sp.stepOverride || c.step || 1;
       input.value = c.value;
       input.dataset.cid = String(sp.cid);
+      sliderWidgets.set(sp.cid, { input, valSpan, fmt: sp.fmt });
 
       let pending = null;
       input.addEventListener("input", () => {
         const v = Number(input.value);
-        valSpan.textContent = String(v);
-        clearTimeout(pending);
+        valSpan.textContent = sp.fmt ? sp.fmt(v) : String(v);
+        if (sp.cid === CID_PAN || sp.cid === CID_TILT || sp.cid === CID_ZOOM) {
+          if (sp.cid === CID_PAN) ptzState.pan = v;
+          if (sp.cid === CID_TILT) ptzState.tilt = v;
+          if (sp.cid === CID_ZOOM) ptzState.zoom = v;
+          updatePtzHud();
+          schedulePtzSend();
+          return;
+        }
+        if (pending !== null) {
+          clearTimeout(pending);
+          pendingSliderTimers.delete(pending);
+        }
+        const sig = ctrlAbort.signal;
         pending = setTimeout(async () => {
+          pendingSliderTimers.delete(pending);
+          pending = null;
           try {
             const updates = sp.pre ? [sp.pre, { cid: sp.cid, value: v }] : [{ cid: sp.cid, value: v }];
             await fetch("/api/control", {
               method: "POST",
+              cache: "no-store",
+              signal: sig,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ updates })
             });
           } catch (_) {}
         }, 35);
+        pendingSliderTimers.add(pending);
       });
 
       item.appendChild(lbl);
@@ -648,10 +868,11 @@
       disconnectPreview();
       return;
     }
-    const w = st.mode_width || 1920;
-    const h = st.mode_height || 1080;
+    const w = st.mode_width || 1280;
+    const h = st.mode_height || 960;
     const fps = st.mode_fps || 30;
     const fmt = st.mode_fourcc || "MJPG";
+    previewWrap.style.aspectRatio = `${w} / ${h}`;
     streamBadge.textContent = `${st.display_name || "vcam"} · ${w}×${h} @ ${fps} fps (${fmt}) · Unlocked for browsers`;
     previewEl.src = "/api/stream.mjpg?t=" + Date.now();
     await loadControlsUI();
@@ -686,10 +907,111 @@
     updateFitButtons("cover");
     if (currentState) selectSource(currentState.source, "cover");
   });
+  fitOrigBtn.addEventListener("click", () => {
+    updateFitButtons("original");
+    if (currentState) selectSource(currentState.source, "original");
+  });
   fitContainBtn.addEventListener("click", () => {
     updateFitButtons("contain");
     if (currentState) selectSource(currentState.source, "contain");
   });
+
+  // Interactive click-and-drag panning + scroll-wheel zoom on live preview
+  let dragSession = null;
+
+  function resetPtzToCenter() {
+    ptzState.pan = 0;
+    ptzState.tilt = 0;
+    ptzState.zoom = 100;
+    syncSliderWidget(CID_PAN, 0);
+    syncSliderWidget(CID_TILT, 0);
+    syncSliderWidget(CID_ZOOM, 100);
+    updatePtzHud();
+    schedulePtzSend();
+  }
+
+  resetPtzBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+  resetPtzBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    resetPtzToCenter();
+  });
+
+  previewWrap.addEventListener("dblclick", (e) => {
+    if (e.target === resetPtzBtn) return;
+    resetPtzToCenter();
+  });
+
+  previewWrap.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target === resetPtzBtn) return;
+    if (!currentState || currentState.running === false) return;
+    e.preventDefault();
+    previewWrap.setPointerCapture(e.pointerId);
+    previewWrap.classList.add("dragging");
+    dragSession = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startPan: ptzState.pan,
+      startTilt: ptzState.tilt,
+      rect: previewWrap.getBoundingClientRect(),
+      geom: getViewportGeometry()
+    };
+  });
+
+  previewWrap.addEventListener("pointermove", (e) => {
+    if (!dragSession || e.pointerId !== dragSession.pointerId) return;
+    const dx = e.clientX - dragSession.startX;
+    const dy = e.clientY - dragSession.startY;
+    const g = dragSession.geom;
+    const camAspect = (g.ow / Math.max(1, g.oh)) || (16 / 9);
+    const wrapW = Math.max(1, dragSession.rect.width);
+    const wrapH = Math.max(1, dragSession.rect.height);
+    const wrapAspect = wrapW / wrapH;
+    const boxW = wrapAspect > camAspect ? wrapH * camAspect : wrapW;
+    const boxH = wrapAspect > camAspect ? wrapH : wrapW / camAspect;
+
+    const dPanNorm = -(dx / Math.max(1, boxW)) * (2.0 * g.cropX / g.maxPan);
+    const dTiltNorm = +(dy / Math.max(1, boxH)) * (2.0 * g.cropY / g.maxTilt);
+
+    const nextPan = Math.round(Math.max(-36000, Math.min(36000, dragSession.startPan + dPanNorm * 36000)));
+    const nextTilt = Math.round(Math.max(-36000, Math.min(36000, dragSession.startTilt + dTiltNorm * 36000)));
+
+    if (nextPan !== ptzState.pan || nextTilt !== ptzState.tilt) {
+      ptzState.pan = nextPan;
+      ptzState.tilt = nextTilt;
+      syncSliderWidget(CID_PAN, nextPan);
+      syncSliderWidget(CID_TILT, nextTilt);
+      updatePtzHud();
+      schedulePtzSend();
+    }
+  });
+
+  function endPreviewDrag(e) {
+    if (!dragSession || e.pointerId !== dragSession.pointerId) return;
+    try { previewWrap.releasePointerCapture(e.pointerId); } catch (_) {}
+    previewWrap.classList.remove("dragging");
+    dragSession = null;
+  }
+  previewWrap.addEventListener("pointerup", endPreviewDrag);
+  previewWrap.addEventListener("pointercancel", endPreviewDrag);
+
+  previewWrap.addEventListener("wheel", (e) => {
+    if (!currentState || currentState.running === false) return;
+    e.preventDefault();
+    const stepMul = e.deltaMode === 1 ? 16 : 1;
+    const factor = Math.exp(-(e.deltaY * stepMul) * 0.0018);
+    let nextZoom = Math.round(ptzState.zoom * factor);
+    if (nextZoom === ptzState.zoom && e.deltaY !== 0) {
+      nextZoom += e.deltaY < 0 ? 4 : -4;
+    }
+    nextZoom = Math.max(100, Math.min(500, nextZoom));
+    if (nextZoom !== ptzState.zoom) {
+      ptzState.zoom = nextZoom;
+      syncSliderWidget(CID_ZOOM, nextZoom);
+      updatePtzHud();
+      schedulePtzSend();
+    }
+  }, { passive: false });
   document.getElementById("use-path-btn").addEventListener("click", () => {
     const p = localPathInput.value.trim();
     if (p) selectSource(p, currentFit);
@@ -715,7 +1037,7 @@
       const r = await fetch("/api/power", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, profile: (currentState && currentState.profile_id) || "logitech_c920" })
+        body: JSON.stringify({ action, profile: (currentState && currentState.profile_id) || "c505e_hd_webcam" })
       });
       const data = await r.json();
       if (!r.ok || !data.ok) {
@@ -734,11 +1056,19 @@
     }
   });
 
-  document.getElementById("reset-ctrls-btn").addEventListener("click", async () => {
+  const resetCtrlsBtn = document.getElementById("reset-ctrls-btn");
+  resetCtrlsBtn.addEventListener("click", async () => {
+    cancelPendingControlUpdates();
+    resetCtrlsBtn.disabled = true;
     try {
-      const r = await fetch("/api/controls/reset", { method: "POST" });
+      const r = await fetch("/api/controls/reset", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
       const data = await r.json();
-      if (r.ok && data.ok) {
+      if (r.ok && data.ok && Array.isArray(data.controls)) {
         renderControlsList(data.controls);
         showToast("Camera controls reset to defaults", "ok");
       } else {
@@ -746,6 +1076,8 @@
       }
     } catch (e) {
       showToast("Reset error: " + e.message, "err");
+    } finally {
+      resetCtrlsBtn.disabled = false;
     }
   });
 

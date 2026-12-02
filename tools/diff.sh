@@ -11,7 +11,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 VCAM="$REPO_ROOT/vcam"
 
-PROFILE="${1:-logitech_c920}"
+PROFILE="${1:-c505e_hd_webcam}"
 SOURCE="${2:-}"
 FRAMES="${3:-45}"
 WIDTH="${4:-640}"

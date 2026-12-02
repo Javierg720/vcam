@@ -587,7 +587,6 @@ void vcam_render_scanlines(
         float gg = p->gain_g * row_flicker;
         float gb = p->gain_b * row_flicker;
 
-        uint64_t rng = splitmix64(p->frame_seed ^ ((uint64_t)yu * 0x94D049BB133111EBULL));
         uint64_t bayer_y_salt = p->frame_seed ^ ((uint64_t)(yu >> 1) * 0xD1B54A32D192ED03ULL);
 
         /* Step across 8-pixel control spans (error < 0.0002 px, ~8x less coord math). */
@@ -595,7 +594,7 @@ void vcam_render_scanlines(
         span_pt pt0 = eval_optic_pt(p, 0.0f, (float)y, cx, cy, inv_max_r, max_r,
                                     inv_ow_m1, inv_oh_m1, sw_m1, sh_m1, rs_x, rs_y);
 
-        float bayer_ny = 0.0f, bayer_cb = 0.0f, bayer_cr = 0.0f;
+        float bayer_cb = 0.0f, bayer_cr = 0.0f;
 
         for (int x0 = 0; x0 < ow; x0 += STEP) {
             int x1 = x0 + STEP;
@@ -685,38 +684,124 @@ void vcam_render_scanlines(
                 g = y_l + (g - y_l) * sat_m;
                 b = y_l + (b - y_l) * sat_m;
 
-                /* Per-frame randomized Gaussian luma grain (sigma 1.0-1.8) + 25% chroma noise */
+                /* R9: Independent per-frame temporal sensor noise: local-luma shot noise + flat read floor */
+                float y_norm = (0.299f * r + 0.587f * g + 0.114f * b) * (1.0f / 255.0f);
+                if (y_norm < 0.0f) y_norm = 0.0f;
+                if (y_norm > 1.0f) y_norm = 1.0f;
+                float local_sig = sqrtf(sig_luma * sig_luma + sig_chroma * sig_chroma * (y_norm * y_norm));
                 if ((x & 1) == 0) {
                     uint64_t bs = splitmix64(bayer_y_salt ^ ((uint64_t)(x >> 1) * 0xBF58476D1CE4E5B9ULL));
-                    bayer_ny = fast_normal(&bs);
-                    bayer_cb = fast_normal(&bs) * sig_chroma;
-                    bayer_cr = fast_normal(&bs) * sig_chroma;
+                    (void)fast_normal(&bs);
+                    bayer_cb = fast_normal(&bs);
+                    bayer_cr = fast_normal(&bs);
                 }
-                float n_pix = fast_normal(&rng);
-                float n_luma = (0.45f * n_pix + 1.18f * bayer_ny) * sig_luma;
+                uint64_t gx0 = (uint64_t)(x >> 5);
+                uint64_t gy0 = (uint64_t)(yu >> 5);
+                float fx_n = (float)(x & 31) * (1.0f / 32.0f);
+                float fy_n = (float)(yu & 31) * (1.0f / 32.0f);
+                uint64_t s00 = splitmix64(p->frame_seed ^ (gx0 * 0x9E3779B97F4A7C15ULL) ^ (gy0 * 0x94D049BB133111EBULL));
+                uint64_t s10 = splitmix64(p->frame_seed ^ ((gx0 + 1) * 0x9E3779B97F4A7C15ULL) ^ (gy0 * 0x94D049BB133111EBULL));
+                uint64_t s01 = splitmix64(p->frame_seed ^ (gx0 * 0x9E3779B97F4A7C15ULL) ^ ((gy0 + 1) * 0x94D049BB133111EBULL));
+                uint64_t s11 = splitmix64(p->frame_seed ^ ((gx0 + 1) * 0x9E3779B97F4A7C15ULL) ^ ((gy0 + 1) * 0x94D049BB133111EBULL));
+                float n00 = fast_normal(&s00);
+                float n10 = fast_normal(&s10);
+                float n01 = fast_normal(&s01);
+                float n11 = fast_normal(&s11);
+                float nx0 = n00 + (n10 - n00) * fx_n;
+                float nx1 = n01 + (n11 - n01) * fx_n;
+                float n_blk = (nx0 + (nx1 - nx0) * fy_n) * 1.48f;
+                float n_luma = n_blk * local_sig;
+                float c_scale = local_sig * 0.01f;
 
-                r += n_luma + 1.402f * bayer_cr;
-                g += n_luma - 0.344136f * bayer_cb - 0.714136f * bayer_cr;
-                b += n_luma + 1.772f * bayer_cb;
+                r += n_luma + 1.402f * bayer_cr * c_scale;
+                g += n_luma - 0.344136f * bayer_cb * c_scale - 0.714136f * bayer_cr * c_scale;
+                b += n_luma + 1.772f * bayer_cb * c_scale;
 
-                /* Light unsharp mask (radius 1.0px, default amount 0.40) AFTER grain using clean source detail */
+                /* R7: Unsharp mask, radius ~1.5px (8-tap ring), exact zero at 128, softening below 128,
+                 * and deliberate wide (~12px) edge halo at the top of the range (229..255). */
                 if (fabsf(usm_g) > 0.005f) {
-                    float b1_r = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + 1.0f, vg, 0)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug - 1.0f, vg, 0)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + 1.0f, 0)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - 1.0f, 0));
-                    float b1_g = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + 1.0f, vg, 1)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug - 1.0f, vg, 1)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + 1.0f, 1)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - 1.0f, 1));
-                    float b1_b = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + 1.0f, vg, 2)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug - 1.0f, vg, 2)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + 1.0f, 2)
-                                        + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - 1.0f, 2));
                     float usm_amt = usm_g * (1.0f - soft_w) * contrast_m * vig;
-                    r += (r_sharp - b1_r) * gr * usm_amt;
-                    g += (g_sharp - b1_g) * gg * usm_amt;
-                    b += (b_sharp - b1_b) * gb * usm_amt;
+                    if (usm_amt < 0.0f) {
+                        const float r4 = 12.0f;
+                        const float rd4 = 8.485f;
+                        float b4_r = 0.125f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + r4, vg, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r4, vg, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + r4, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - r4, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + rd4, vg + rd4, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - rd4, vg + rd4, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + rd4, vg - rd4, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - rd4, vg - rd4, 0));
+                        float b4_g = 0.125f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + r4, vg, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r4, vg, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + r4, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - r4, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + rd4, vg + rd4, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - rd4, vg + rd4, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + rd4, vg - rd4, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - rd4, vg - rd4, 1));
+                        float b4_b = 0.125f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + r4, vg, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r4, vg, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + r4, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - r4, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + rd4, vg + rd4, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - rd4, vg + rd4, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + rd4, vg - rd4, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - rd4, vg - rd4, 2));
+                        r += (r_sharp - b4_r) * gr * usm_amt;
+                        g += (g_sharp - b4_g) * gg * usm_amt;
+                        b += (b_sharp - b4_b) * gb * usm_amt;
+                    } else {
+                        const float r_ax = 1.5f;
+                        const float r_dg = 1.06066f;
+                        float b1_r = 0.125f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + r_ax, vg, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_ax, vg, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + r_ax, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - r_ax, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + r_dg, vg + r_dg, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_dg, vg + r_dg, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + r_dg, vg - r_dg, 0)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_dg, vg - r_dg, 0));
+                        float b1_g = 0.125f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + r_ax, vg, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_ax, vg, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + r_ax, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - r_ax, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + r_dg, vg + r_dg, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_dg, vg + r_dg, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + r_dg, vg - r_dg, 1)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_dg, vg - r_dg, 1));
+                        float b1_b = 0.125f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + r_ax, vg, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_ax, vg, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + r_ax, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - r_ax, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + r_dg, vg + r_dg, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_dg, vg + r_dg, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug + r_dg, vg - r_dg, 2)
+                                             + sample_rgb_ch(p->src_rgb, sw, sh, ug - r_dg, vg - r_dg, 2));
+                        r += (r_sharp - b1_r) * gr * usm_amt;
+                        g += (g_sharp - b1_g) * gg * usm_amt;
+                        b += (b_sharp - b1_b) * gb * usm_amt;
+                        if (usm_amt > 0.8f) {
+                            const float rh = 12.0f;
+                            float b4_r = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + rh, vg, 0)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug - rh, vg, 0)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + rh, 0)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - rh, 0));
+                            float b4_g = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + rh, vg, 1)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug - rh, vg, 1)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + rh, 1)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - rh, 1));
+                            float b4_b = 0.25f * (sample_rgb_ch(p->src_rgb, sw, sh, ug + rh, vg, 2)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug - rh, vg, 2)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg + rh, 2)
+                                                + sample_rgb_ch(p->src_rgb, sw, sh, ug, vg - rh, 2));
+                            float halo_amt = (usm_amt - 0.8f) * 1.45f;
+                            if (halo_amt > 8.5f) halo_amt = 8.5f;
+                            r += (r_sharp - b4_r) * gr * halo_amt;
+                            g += (g_sharp - b4_g) * gg * halo_amt;
+                            b += (b_sharp - b4_b) * gb * halo_amt;
+                        }
+                    }
                 }
 
                 size_t di = (size_t)x * 3;

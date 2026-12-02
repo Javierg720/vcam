@@ -4,7 +4,8 @@
 //! - `/api/profile`, `/api/state`, `POST /api/upload`, `POST /api/source`, `DELETE /api/upload`
 
 use crate::daemon::{is_pid_alive, load_runtime_state, preview_jpeg_path, request_source_reload};
-use crate::pipeline::source::is_image_extension;
+use crate::pipeline::source::{is_image_extension, FitMode};
+use crate::pipeline::temporal::{compute_ptz_viewport, CID_ZOOM_ABS};
 use crate::profile::fourcc_str;
 use crate::shm::{ShmHandle, VCAM_SHM_PATH};
 use serde::{Deserialize, Serialize};
@@ -376,6 +377,33 @@ fn handle_http(
                     merged.insert("mode_width".to_string(), serde_json::json!(w));
                     merged.insert("mode_height".to_string(), serde_json::json!(h));
                     merged.insert("mode_fps".to_string(), serde_json::json!(fps));
+                    let sw = merged
+                        .get("src_width")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(w as u64) as u32;
+                    let sh = merged
+                        .get("src_height")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(h as u64) as u32;
+                    let fit_s = merged
+                        .get("fit")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("cover");
+                    let zoom = (shm.read_ctrl(CID_ZOOM_ABS).unwrap_or(100) as f32 / 100.0)
+                        .clamp(1.0, 5.0);
+                    let (cx, cy, mx, my) = compute_ptz_viewport(
+                        sw.max(1),
+                        sh.max(1),
+                        w.max(1),
+                        h.max(1),
+                        FitMode::from_str(fit_s),
+                        0.085,
+                        zoom,
+                    );
+                    merged.insert("ptz_crop_x".to_string(), serde_json::json!(cx));
+                    merged.insert("ptz_crop_y".to_string(), serde_json::json!(cy));
+                    merged.insert("ptz_max_pan".to_string(), serde_json::json!(mx));
+                    merged.insert("ptz_max_tilt".to_string(), serde_json::json!(my));
                 }
             }
             merged.insert(
@@ -445,7 +473,7 @@ fn handle_http(
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(55));
+                thread::sleep(Duration::from_millis(35));
             }
         }
         ("GET", "/api/controls") => match ShmHandle::open_existing(VCAM_SHM_PATH) {
@@ -533,21 +561,27 @@ fn handle_http(
                 &serde_json::json!({ "ok": true, "applied": applied }),
             );
         }
-        ("POST", "/api/controls/reset") => match ShmHandle::open_existing(VCAM_SHM_PATH) {
-            Ok(shm) => {
-                let controls = shm.reset_controls();
-                write_json(
-                    &mut stream,
-                    "200 OK",
-                    &serde_json::json!({ "ok": true, "controls": controls }),
-                );
+        ("POST", "/api/controls/reset") => {
+            if content_length > 0 && content_length <= 4096 {
+                let mut discard = vec![0u8; content_length as usize];
+                let _ = reader.read_exact(&mut discard);
             }
-            Err(e) => write_json(
-                &mut stream,
-                "503 Service Unavailable",
-                &serde_json::json!({ "ok": false, "error": e }),
-            ),
-        },
+            match ShmHandle::open_existing(VCAM_SHM_PATH) {
+                Ok(shm) => {
+                    let controls = shm.reset_controls();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({ "ok": true, "controls": controls }),
+                    );
+                }
+                Err(e) => write_json(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
         ("POST", "/api/power") => {
             if content_length == 0 || content_length > 4096 {
                 write_json(
@@ -600,7 +634,7 @@ fn handle_http(
                     }
                 }
                 "up" => {
-                    let prof = parsed.profile.unwrap_or_else(|| "logitech_c920".to_string());
+                    let prof = parsed.profile.unwrap_or_else(|| "c505e_hd_webcam".to_string());
                     let st = Command::new(&exe)
                         .env("VCAM_ROOT", root)
                         .args(["up", &prof])
@@ -744,7 +778,7 @@ fn handle_http(
             };
             let current_fit = load_runtime_state()
                 .map(|s| s.fit)
-                .unwrap_or_else(|| "cover".to_string());
+                .unwrap_or_else(|| "document".to_string());
             let fit = parsed.fit.unwrap_or(current_fit);
             match request_source_reload(&parsed.source, &fit) {
                 Ok(st) => write_json(

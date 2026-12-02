@@ -22,6 +22,8 @@ pub struct ModeSpec {
     pub width: u32,
     pub height: u32,
     pub fps: Vec<u32>,
+    #[serde(default)]
+    pub yuyv_fps: Option<Vec<u32>>,
     pub formats: Vec<String>,
 }
 
@@ -108,6 +110,10 @@ pub struct DeviceProfile {
     pub model: String,
     pub vid: String,
     pub pid: String,
+    #[serde(default)]
+    pub bcd_device: Option<String>,
+    #[serde(default)]
+    pub audio_channels: Option<u32>,
     pub bus_info: String,
     pub sensor_seed: u64,
     pub native_mode: NativeMode,
@@ -174,6 +180,11 @@ impl DeviceProfile {
             }
             if m.fps.is_empty() || m.fps.iter().any(|&f| f == 0 || f > 120) {
                 return Err(format!("invalid fps list in mode {}x{}", m.width, m.height));
+            }
+            if let Some(ref yf) = m.yuyv_fps {
+                if yf.is_empty() || yf.iter().any(|&f| f == 0 || f > 120) {
+                    return Err(format!("invalid yuyv_fps list in mode {}x{}", m.width, m.height));
+                }
             }
             if m.formats.is_empty() {
                 return Err(format!("empty formats in mode {}x{}", m.width, m.height));
@@ -276,7 +287,7 @@ mod tests {
     #[test]
     fn loads_and_validates_bundled_profiles() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for name in ["logitech_c920", "chicony_integrated_720p"] {
+        for name in ["c505e_hd_webcam", "logitech_c920", "chicony_integrated_720p"] {
             let path = DeviceProfile::resolve_path(&root, name).expect("resolve profile");
             let prof = DeviceProfile::load(&path).expect("load profile");
             assert_eq!(prof.id, name);

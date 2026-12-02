@@ -57,10 +57,10 @@ impl FrameEncoder {
     pub fn new(spec: EncoderSpec) -> Self {
         let mut os_rng = rand::rngs::OsRng;
         let encode_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(6)
+            .num_threads(4)
             .thread_name(|i| format!("vcam-enc-{i}"))
             .build()
-            .expect("build 6-thread MJPEG encode pool");
+            .expect("build 4-thread MJPEG encode pool");
         let mut enc = Self {
             spec,
             frames_since_key: 0,
@@ -200,26 +200,9 @@ impl FrameEncoder {
         quality: u8,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let mcu_cols = width / 16;
+        // Encode directly on the hot render thread in a single zero-futex AVX2 pass (~1.2 ms at 1080p)
+        // so OS scheduler wakeup latency on worker threads never stalls 30fps pacing or WebRTC VP8 threads.
         let mcu_rows = height / 8;
-
-        let mut slice_mcu_rows = mcu_rows;
-        for target_slices in [27u32, 15, 12, 10, 9, 8, 6, 5, 4, 3, 2] {
-            if mcu_rows % target_slices == 0 {
-                let rows = mcu_rows / target_slices;
-                if rows >= 1 && (rows * mcu_cols) <= u16::MAX as u32 {
-                    slice_mcu_rows = rows;
-                    break;
-                }
-            }
-        }
-        let num_slices = (mcu_rows / slice_mcu_rows) as usize;
-        let restart_interval: u16 = if num_slices > 1 {
-            (slice_mcu_rows * mcu_cols) as u16
-        } else {
-            0
-        };
-
         let mut hdr = [0u8; 1024];
         let hdr_len = unsafe {
             vcam_mjpeg_write_header(
@@ -228,61 +211,32 @@ impl FrameEncoder {
                 width,
                 height,
                 quality,
-                restart_interval,
+                0,
             )
         };
         if hdr_len == 0 {
             return Err("mjpeg header build failed".into());
         }
 
-        let slice_cap = ((width as usize) * (slice_mcu_rows as usize * 8) * 2).max(65536);
-        if self.slice_bufs.len() != num_slices {
-            self.slice_bufs
-                .resize_with(num_slices, || vec![0u8; slice_cap]);
-        }
-        for b in &mut self.slice_bufs {
-            if b.len() < slice_cap {
-                b.resize(slice_cap, 0);
-            }
-        }
-
-        let src_ptr = yuyv_jfi.as_ptr() as usize;
-        let slice_bufs = &mut self.slice_bufs;
-        let lengths: Vec<usize> = self.encode_pool.install(|| {
-            slice_bufs
-                .par_iter_mut()
-                .enumerate()
-                .map(|(s, buf)| {
-                    let my0 = (s as u32) * slice_mcu_rows;
-                    let my1 = my0 + slice_mcu_rows;
-                    unsafe {
-                        vcam_mjpeg_encode_yuyv_slice(
-                            src_ptr as *const u8,
-                            width,
-                            height,
-                            my0,
-                            my1,
-                            quality,
-                            buf.as_mut_ptr(),
-                            buf.len(),
-                        )
-                    }
-                })
-                .collect()
-        });
-
-        let total_len = hdr_len + lengths.iter().sum::<usize>() + num_slices * 2 + 2;
-        out.reserve(total_len);
-        out.extend_from_slice(&hdr[..hdr_len]);
-        for (s, &len) in lengths.iter().enumerate() {
-            out.extend_from_slice(&self.slice_bufs[s][..len]);
-            if s + 1 < num_slices {
-                out.push(0xFF);
-                out.push(0xD0 + ((s as u8) & 7));
-            }
-        }
-        out.push(0xFF);
-        out.push(0xD9);
+        let max_body = ((width as usize) * (height as usize) * 2).max(65536);
+        out.resize(hdr_len + max_body + 2, 0);
+        out[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+        let body_len = unsafe {
+            vcam_mjpeg_encode_yuyv_slice(
+                yuyv_jfi.as_ptr(),
+                width,
+                height,
+                0,
+                mcu_rows,
+                quality,
+                out.as_mut_ptr().add(hdr_len),
+                max_body,
+            )
+        };
+        let end = hdr_len + body_len;
+        out[end] = 0xFF;
+        out[end + 1] = 0xD9;
+        out.truncate(end + 2);
         Ok(())
     }
 
@@ -389,7 +343,7 @@ pub fn encode_jfi_yuyv_to_bt601_yuyv(yuyv_jfi: &[u8], width: u32, height: u32, o
     let stride = w * 2;
     out.resize(stride * h, 0);
 
-    out.par_chunks_mut(stride)
+    out.chunks_mut(stride)
         .enumerate()
         .for_each(|(y, dst_row)| {
             let src_row = &yuyv_jfi[y * stride..(y + 1) * stride];

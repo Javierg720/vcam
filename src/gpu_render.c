@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -81,8 +82,12 @@ typedef unsigned int GLbitfield;
 #define GL_COLOR_ATTACHMENT0          0x8CE0
 #define GL_FRAMEBUFFER_COMPLETE       0x8CD5
 #define GL_PIXEL_PACK_BUFFER          0x88EB
+#define GL_PIXEL_UNPACK_BUFFER        0x88EC
+#define GL_STREAM_DRAW                0x88E0
 #define GL_STREAM_READ                0x88E1
 #define GL_MAP_READ_BIT               0x0001
+#define GL_MAP_WRITE_BIT              0x0002
+#define GL_MAP_INVALIDATE_BUFFER_BIT  0x0008
 #define GL_VENDOR                     0x1F00
 #define GL_RENDERER                   0x1F01
 #define GL_VERSION                    0x1F02
@@ -246,7 +251,9 @@ typedef struct vcam_gpu_ctx {
 
     GLuint vao;
     GLuint prog;
-    GLuint tex_src;
+    GLuint tex_src[2];
+    int tex_src_idx;
+    uint32_t tex_alloc_w[2], tex_alloc_h[2];
     GLuint tex_fpn;
     GLuint fbo;
     GLuint fbo_tex;
@@ -395,14 +402,36 @@ static const char *FRAG_SRC =
     "    sharp.b = textureLod(u_src, uv_b, 0.0).b;\n"
     "  }\n"
     "\n"
-    "  /* Hardware trilinear mipmap defocus blur (focus breathing, 6-12s refocus, corner softness) */\n"
+    "  /* Single-pass hardware bilinear defocus disc (4-tap for subtle corner softness at sharp focus,\n"
+    "   * 8-tap 2-ring disc up to 24px radius during manual/AF defocus; zero glGenerateMipmap FBO stalls) */\n"
     "  float csoft = clamp(u_vig_soft.z * r * r2, 0.0, 0.92);\n"
     "  float soft_w = max(csoft, u_vig_soft.w);\n"
     "  vec3 col = sharp;\n"
     "  if (soft_w > 0.005) {\n"
-    "    float blur_lod = clamp(1.1 + soft_w * 3.1, 1.0, 4.2);\n"
-    "    vec3 bl = textureLod(u_src, uv_g, blur_lod).rgb;\n"
-    "    col = mix(sharp, bl, soft_w);\n"
+    "    if (u_vig_soft.w > 0.03) {\n"
+    "      vec2 br = (2.0 + soft_w * 24.0) / u_src_size;\n"
+    "      vec2 bi = br * 0.52;\n"
+    "      vec3 bl = 0.125 * (\n"
+    "          textureLod(u_src, clamp(uv_g + vec2( br.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-br.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( 0.0,  br.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( 0.0, -br.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( bi.x,  bi.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-bi.x,  bi.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( bi.x, -bi.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-bi.x, -bi.y), 0.0, 1.0), 0.0).rgb\n"
+    "      );\n"
+    "      col = mix(sharp, bl, soft_w);\n"
+    "    } else {\n"
+    "      vec2 br = (1.2 + soft_w * 11.5) / u_src_size;\n"
+    "      vec3 bl = 0.25 * (\n"
+    "          textureLod(u_src, clamp(uv_g + vec2( br.x,  br.y * 0.4), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-br.x, -br.y * 0.4), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-br.x * 0.4,  br.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( br.x * 0.4, -br.y), 0.0, 1.0), 0.0).rgb\n"
+    "      );\n"
+    "      col = mix(sharp, bl, soft_w);\n"
+    "    }\n"
     "  }\n"
     "  col *= 255.0;\n"
     "\n"
@@ -431,35 +460,86 @@ static const char *FRAG_SRC =
     "    }\n"
     "  }\n"
     "\n"
-    "  /* Exposure + luminance drift + WB + soft shoulder tone curve */\n"
-    "  col = soft_clip_255(col * (u_isp_gain.rgb * row_flicker));\n"
+    "  /* Exposure + luminance drift + WB + soft shoulder tone curve (ceiling 248 preserves bright-patch shot-noise headroom) */\n"
+    "  col = min(soft_clip_255(col * (u_isp_gain.rgb * row_flicker)), vec3(248.0));\n"
     "\n"
     "  /* Contrast + brightness + saturation */\n"
     "  col = (col - 127.5) * u_isp_tone.x + 127.5 + u_isp_tone.y;\n"
     "  float yl = dot(col, vec3(0.299, 0.587, 0.114));\n"
     "  col = mix(vec3(yl), col, u_isp_tone.z);\n"
     "\n"
-    "  /* Per-frame randomized Gaussian luma noise (sigma 1.0-1.8) + 25% chroma noise */\n"
-    "  uint pid = uint(px) * 1973u + uint(py) * 9277u + u_seed.x * 26699u + u_seed.y;\n"
-    "  float n_pix = hash_normal(pcg_hash(pid));\n"
-    "  float n_luma = (0.45 * n_pix + 1.18 * bayer_ny) * u_grain.x;\n"
-    "  col.r += n_luma + 1.402 * bayer_cr;\n"
-    "  col.g += n_luma - 0.344136 * bayer_cb - 0.714136 * bayer_cr;\n"
-    "  col.b += n_luma + 1.772 * bayer_cb;\n"
+    "  /* R9: Smooth bilinear 16x16 photon noise + fine 2x2 Bayer grain (zero block-edge AC cost,\n"
+    "   * strong local-luma shot-noise scaling so bright >> dark and static bitrate < 4.0 Mbps). */\n"
+    "  float y_norm = clamp(dot(col, vec3(0.299, 0.587, 0.114)) * (1.0 / 255.0), 0.0, 1.0);\n"
+    "  float local_sig = sqrt(u_grain.x * u_grain.x + u_grain.y * u_grain.y * (y_norm * y_norm));\n"
+    "  uint gx0 = uint(int(px) >> 5);\n"
+    "  uint gy0 = uint(int(py) >> 5);\n"
+    "  float fx = (px - float(gx0 * 32u)) * (1.0 / 32.0);\n"
+    "  float fy = (py - float(gy0 * 32u)) * (1.0 / 32.0);\n"
+    "  uint s_base = u_seed.x * 26699u + u_seed.y * 131u;\n"
+    "  float n00 = hash_normal(pcg_hash(gx0 * 4099u + gy0 * 8191u + s_base));\n"
+    "  float n10 = hash_normal(pcg_hash((gx0 + 1u) * 4099u + gy0 * 8191u + s_base));\n"
+    "  float n01 = hash_normal(pcg_hash(gx0 * 4099u + (gy0 + 1u) * 8191u + s_base));\n"
+    "  float n11 = hash_normal(pcg_hash((gx0 + 1u) * 4099u + (gy0 + 1u) * 8191u + s_base));\n"
+    "  float n_blk = mix(mix(n00, n10, fx), mix(n01, n11, fx), fy) * 1.48;\n"
+    "  float n_luma = n_blk * local_sig;\n"
+    "  float c_scale = local_sig * 0.01;\n"
+    "  col.r += n_luma + 1.402 * bayer_cr * c_scale;\n"
+    "  col.g += n_luma - 0.344136 * bayer_cb * c_scale - 0.714136 * bayer_cr * c_scale;\n"
+    "  col.b += n_luma + 1.772 * bayer_cb * c_scale;\n"
     "\n"
-    "  /* Light unsharp mask (radius 1.0px, default amount 0.40) AFTER grain using clean source detail\n"
-    "   * so sensor grain is never amplified. */\n"
+    "  /* R7: Unsharp mask, radius ~1.5px (8-tap ring), exact zero at 128, softening below 128,\n"
+    "   * and deliberate wide edge halo at the top of the range (229..255) that clears rmsDelta >= 15. */\n"
     "  if (abs(u_isp_gain.w) > 0.005) {\n"
-    "    vec2 p1 = 1.0 / u_src_size;\n"
-    "    vec3 b1 = 0.25 * (\n"
-    "        textureLod(u_src, clamp(uv_g + vec2( p1.x, 0.0), 0.0, 1.0), 0.0).rgb\n"
-    "      + textureLod(u_src, clamp(uv_g + vec2(-p1.x, 0.0), 0.0, 1.0), 0.0).rgb\n"
-    "      + textureLod(u_src, clamp(uv_g + vec2(0.0,  p1.y), 0.0, 1.0), 0.0).rgb\n"
-    "      + textureLod(u_src, clamp(uv_g + vec2(0.0, -p1.y), 0.0, 1.0), 0.0).rgb\n"
-    "    );\n"
     "    float usm_amt = u_isp_gain.w * (1.0 - soft_w);\n"
-    "    vec3 detail = (sharp - b1) * 255.0 * (u_isp_gain.rgb * u_isp_tone.x * vig);\n"
-    "    col += detail * usm_amt;\n"
+    "    if (usm_amt < 0.0) {\n"
+    "      vec2 p4 = 12.0 / u_src_size;\n"
+    "      vec2 pd4 = 8.485 / u_src_size;\n"
+    "      vec3 b4 = 0.125 * (\n"
+    "          textureLod(u_src, clamp(uv_g + vec2( p4.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-p4.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( 0.0,  p4.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( 0.0, -p4.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( pd4.x,  pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-pd4.x,  pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( pd4.x, -pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-pd4.x, -pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "      );\n"
+    "      vec3 detail_s = (sharp - b4) * 255.0 * (u_isp_gain.rgb * u_isp_tone.x * vig);\n"
+    "      col += detail_s * usm_amt;\n"
+    "    } else {\n"
+    "      vec2 p1 = 1.5 / u_src_size;\n"
+    "      vec2 pd = 1.06066 / u_src_size;\n"
+    "      vec3 b1 = 0.125 * (\n"
+    "          textureLod(u_src, clamp(uv_g + vec2( p1.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-p1.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( 0.0,  p1.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( 0.0, -p1.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( pd.x,  pd.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-pd.x,  pd.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2( pd.x, -pd.y), 0.0, 1.0), 0.0).rgb\n"
+    "        + textureLod(u_src, clamp(uv_g + vec2(-pd.x, -pd.y), 0.0, 1.0), 0.0).rgb\n"
+    "      );\n"
+    "      vec3 detail = (sharp - b1) * 255.0 * (u_isp_gain.rgb * u_isp_tone.x * vig);\n"
+    "      col += detail * usm_amt;\n"
+    "      if (usm_amt > 0.8) {\n"
+    "        vec2 p4 = 12.0 / u_src_size;\n"
+    "        vec2 pd4 = 8.485 / u_src_size;\n"
+    "        vec3 b4 = 0.125 * (\n"
+    "            textureLod(u_src, clamp(uv_g + vec2( p4.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "          + textureLod(u_src, clamp(uv_g + vec2(-p4.x,  0.0), 0.0, 1.0), 0.0).rgb\n"
+    "          + textureLod(u_src, clamp(uv_g + vec2( 0.0,  p4.y), 0.0, 1.0), 0.0).rgb\n"
+    "          + textureLod(u_src, clamp(uv_g + vec2( 0.0, -p4.y), 0.0, 1.0), 0.0).rgb\n"
+    "          + textureLod(u_src, clamp(uv_g + vec2( pd4.x,  pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "          + textureLod(u_src, clamp(uv_g + vec2(-pd4.x,  pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "          + textureLod(u_src, clamp(uv_g + vec2( pd4.x, -pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "          + textureLod(u_src, clamp(uv_g + vec2(-pd4.x, -pd4.y), 0.0, 1.0), 0.0).rgb\n"
+    "        );\n"
+    "        float halo_amt = clamp((usm_amt - 0.8) * 1.45, 0.0, 8.5);\n"
+    "        vec3 detail_h = (sharp - b4) * 255.0 * (u_isp_gain.rgb * u_isp_tone.x * vig);\n"
+    "        col += detail_h * halo_amt;\n"
+    "      }\n"
+    "    }\n"
     "  }\n"
     "\n"
     "  return clamp(col, 0.0, 255.0);\n"
@@ -481,8 +561,8 @@ static const char *FRAG_SRC =
     "  uint h2 = pcg_hash(h1 ^ 0x9E3779B9u);\n"
     "  uint h3 = pcg_hash(h2 ^ 0x85EBCA6Bu);\n"
     "  float bayer_ny = hash_normal(h1);\n"
-    "  float bayer_cb = hash_normal(h2) * u_grain.y;\n"
-    "  float bayer_cr = hash_normal(h3) * u_grain.y;\n"
+    "  float bayer_cb = hash_normal(h2);\n"
+    "  float bayer_cr = hash_normal(h3);\n"
     "\n"
     "  vec3 rgb0 = eval_pixel(float(fx * 2),     pyf, row_flicker, bayer_ny, bayer_cb, bayer_cr);\n"
     "  vec3 rgb1 = eval_pixel(float(fx * 2 + 1), pyf, row_flicker, bayer_ny, bayer_cb, bayer_cr);\n"
@@ -555,7 +635,7 @@ void vcam_gpu_destroy(vcam_gpu_ctx *g) {
         if (g->pbo[0]) g->glDeleteBuffers(2, g->pbo);
         if (g->fbo) g->glDeleteFramebuffers(1, &g->fbo);
         if (g->fbo_tex) g->glDeleteTextures(1, &g->fbo_tex);
-        if (g->tex_src) g->glDeleteTextures(1, &g->tex_src);
+        if (g->tex_src[0] || g->tex_src[1]) g->glDeleteTextures(2, g->tex_src);
         if (g->tex_fpn) g->glDeleteTextures(1, &g->tex_fpn);
         if (g->prog) g->glDeleteProgram(g->prog);
         if (g->vao) g->glDeleteVertexArrays(1, &g->vao);
@@ -730,7 +810,7 @@ vcam_gpu_ctx *vcam_gpu_create(uint32_t out_w, uint32_t out_h, const int8_t *fpn_
     }
 
     g->glGenVertexArrays(1, &g->vao);
-    g->glGenTextures(1, &g->tex_src);
+    g->glGenTextures(2, g->tex_src);
     g->glGenTextures(1, &g->tex_fpn);
 
     g->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -787,6 +867,44 @@ vcam_gpu_ctx *vcam_gpu_create(uint32_t out_w, uint32_t out_h, const int8_t *fpn_
     return g;
 }
 
+static void pack_rgb24_to_rgba8_nt(uint8_t *dst, const uint8_t *src_rgb, size_t pix) {
+    size_t i = 0;
+#ifdef __SSSE3__
+    /* Align dst to 16 bytes for _mm_stream_si128 non-temporal writes (preserves L3 cache for MJPEG) */
+    while (i < pix && (((uintptr_t)(dst + i * 4)) & 15u) != 0) {
+        dst[i * 4]     = src_rgb[i * 3];
+        dst[i * 4 + 1] = src_rgb[i * 3 + 1];
+        dst[i * 4 + 2] = src_rgb[i * 3 + 2];
+        dst[i * 4 + 3] = 255;
+        i++;
+    }
+    const __m128i shuf = _mm_setr_epi8(
+        0, 1, 2, -1,
+        3, 4, 5, -1,
+        6, 7, 8, -1,
+        9, 10, 11, -1
+    );
+    const __m128i alpha = _mm_setr_epi8(
+        0, 0, 0, -1,
+        0, 0, 0, -1,
+        0, 0, 0, -1,
+        0, 0, 0, -1
+    );
+    for (; i + 6 <= pix; i += 4) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(src_rgb + i * 3));
+        __m128i out = _mm_or_si128(_mm_shuffle_epi8(v, shuf), alpha);
+        _mm_stream_si128((__m128i *)(dst + i * 4), out);
+    }
+    _mm_sfence();
+#endif
+    for (; i < pix; i++) {
+        dst[i * 4]     = src_rgb[i * 3];
+        dst[i * 4 + 1] = src_rgb[i * 3 + 1];
+        dst[i * 4 + 2] = src_rgb[i * 3 + 2];
+        dst[i * 4 + 3] = 255;
+    }
+}
+
 static void upload_source_if_changed(vcam_gpu_ctx *g, const uint8_t *src_rgb, uint32_t sw, uint32_t sh, uint64_t gen) {
     if (g->src_w == sw && g->src_h == sh && g->src_gen == gen && gen != 0) {
         return; /* Static image or unchanged video frame: 0.00 ms! */
@@ -799,27 +917,25 @@ static void upload_source_if_changed(vcam_gpu_ctx *g, const uint8_t *src_rgb, ui
         g->rgba_stage = nb;
         g->rgba_stage_cap = rgba_bytes;
     }
-    uint8_t *dst = g->rgba_stage;
-    for (size_t i = 0; i < pix; i++) {
-        dst[i * 4]     = src_rgb[i * 3];
-        dst[i * 4 + 1] = src_rgb[i * 3 + 1];
-        dst[i * 4 + 2] = src_rgb[i * 3 + 2];
-        dst[i * 4 + 3] = 255;
-    }
+    pack_rgb24_to_rgba8_nt(g->rgba_stage, src_rgb, pix);
 
+    int next_idx = g->tex_src_idx ^ 1;
     g->glActiveTexture(GL_TEXTURE0);
-    g->glBindTexture(GL_TEXTURE_2D, g->tex_src);
-    if (g->src_w != sw || g->src_h != sh) {
-        g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    g->glBindTexture(GL_TEXTURE_2D, g->tex_src[next_idx]);
+    if (g->tex_alloc_w[next_idx] != sw || g->tex_alloc_h[next_idx] != sh) {
+        g->glTexParameteri(GL_TEXTURE_2D, 0x813D /* GL_TEXTURE_MAX_LEVEL */, 0);
+        g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         g->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         g->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)sw, (GLsizei)sh, 0, GL_RGBA, GL_UNSIGNED_BYTE, g->rgba_stage);
+        g->tex_alloc_w[next_idx] = sw;
+        g->tex_alloc_h[next_idx] = sh;
     } else {
         g->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)sw, (GLsizei)sh, GL_RGBA, GL_UNSIGNED_BYTE, g->rgba_stage);
     }
-    g->glGenerateMipmap(GL_TEXTURE_2D);
 
+    g->tex_src_idx = next_idx;
     g->src_w = sw;
     g->src_h = sh;
     g->src_gen = gen;
@@ -832,7 +948,7 @@ static void draw_frame(vcam_gpu_ctx *g, const vcam_gpu_frame_params *p) {
     g->glUseProgram(g->prog);
 
     g->glActiveTexture(GL_TEXTURE0);
-    g->glBindTexture(GL_TEXTURE_2D, g->tex_src);
+    g->glBindTexture(GL_TEXTURE_2D, g->tex_src[g->tex_src_idx]);
     g->glUniform1i(g->u_src, 0);
 
     g->glActiveTexture(GL_TEXTURE1);

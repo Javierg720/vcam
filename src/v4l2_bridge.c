@@ -248,6 +248,8 @@ struct vcam_v4l2_cap {
     int                  streaming;
 };
 
+void vcam_v4l2_cap_close(struct vcam_v4l2_cap *ctx);
+
 int vcam_v4l2_cap_open(struct vcam_v4l2_cap *ctx, const char *path,
                        uint32_t pixfmt, uint32_t width, uint32_t height, uint32_t fps) {
     memset(ctx, 0, sizeof(*ctx));
@@ -301,24 +303,24 @@ int vcam_v4l2_cap_open(struct vcam_v4l2_cap *ctx, const char *path,
         buf.index = i;
         if (xioctl(ctx->fd, VIDIOC_QUERYBUF, &buf) < 0) {
             int err = -errno;
-            close(ctx->fd);
-            ctx->fd = -1;
+            ctx->buf_count = i;
+            vcam_v4l2_cap_close(ctx);
             return err;
         }
         void *p = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED,
                        ctx->fd, buf.m.offset);
         if (p == MAP_FAILED) {
             int err = -errno;
-            close(ctx->fd);
-            ctx->fd = -1;
+            ctx->buf_count = i;
+            vcam_v4l2_cap_close(ctx);
             return err;
         }
         ctx->bufs[i].ptr = p;
         ctx->bufs[i].length = buf.length;
         if (xioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0) {
             int err = -errno;
-            close(ctx->fd);
-            ctx->fd = -1;
+            ctx->buf_count = i + 1;
+            vcam_v4l2_cap_close(ctx);
             return err;
         }
     }
@@ -327,8 +329,7 @@ int vcam_v4l2_cap_open(struct vcam_v4l2_cap *ctx, const char *path,
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(ctx->fd, VIDIOC_STREAMON, &type) < 0) {
         int err = -errno;
-        close(ctx->fd);
-        ctx->fd = -1;
+        vcam_v4l2_cap_close(ctx);
         return err;
     }
     ctx->streaming = 1;

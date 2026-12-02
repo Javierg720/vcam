@@ -59,8 +59,8 @@
   }
 
   function grabLumaGrid(video, gw = 160, gh = 90) {
-    canvas.width = gw;
-    canvas.height = gh;
+    if (canvas.width !== gw) canvas.width = gw;
+    if (canvas.height !== gh) canvas.height = gh;
     ctx.drawImage(video, 0, 0, gw, gh);
     const data = ctx.getImageData(0, 0, gw, gh).data;
     const rgba = new Uint8Array(data.buffer.slice(0));
@@ -106,29 +106,36 @@
       const m = vids.find(d => d.deviceId === q || d.label.includes(q));
       if (m) return m;
     }
-    if (profile && profile.display_name) {
-      const m = vids.find(d => d.label.includes(profile.display_name) ||
-        (profile.vid && d.label.toLowerCase().includes(profile.vid.toLowerCase())));
-      if (m) return m;
+    const labelMatch = (d) =>
+      (profile && profile.display_name && (d.label.includes(profile.display_name) ||
+        (profile.vid && d.label.toLowerCase().includes(profile.vid.toLowerCase())))) ||
+      (state && state.display_name && d.label.includes(state.display_name));
+    const matches = vids.filter(labelMatch);
+    if (matches.length > 0) {
+      // When both a physical webcam (/dev/video0) and virtual vcam (/dev/video5) share the
+      // identical display_name (e.g. "C505e HD Webcam"), the higher-numbered virtual device
+      // appears last in Chromium's enumeration list.
+      return matches[matches.length - 1];
     }
-    if (state && state.display_name) {
-      const m = vids.find(d => d.label.includes(state.display_name));
-      if (m) return m;
-    }
-    return vids[0] || null;
+    return vids[vids.length - 1] || null;
   }
 
-  async function openTrack(deviceId, extraVideo = {}) {
+  function profileHasPtz(profile) {
+    return !!(profile && Array.isArray(profile.controls) &&
+      profile.controls.some(c => c.key === "pan_absolute" || c.key === "tilt_absolute" || c.key === "zoom_absolute"));
+  }
+
+  async function openTrack(deviceId, extraVideo = {}, requestPtz = false) {
+    const base = {
+      deviceId: deviceId ? { exact: deviceId } : undefined
+    };
+    if (requestPtz) {
+      base.pan = true;
+      base.tilt = true;
+      base.zoom = true;
+    }
     const constraints = {
-      video: Object.assign(
-        {
-          deviceId: deviceId ? { exact: deviceId } : undefined,
-          pan: true,
-          tilt: true,
-          zoom: true
-        },
-        extraVideo
-      ),
+      video: Object.assign(base, extraVideo),
       audio: false
     };
     const stream = await navigator.mediaDevices.getUserMedia(constraints);
@@ -225,17 +232,25 @@
         meanAbsDelta: 0
       };
       try {
+        const isModeSwitch = (typeof lowVal === "string" || typeof highVal === "string");
+        const keepSetup = (setupBefore && !(name in setupBefore)) ? setupBefore : {};
         if (setupBefore) {
           await track.applyConstraints({ advanced: [setupBefore] });
-          await waitFrames(videoEl, 3);
+          if (isModeSwitch) {
+            await new Promise(r => setTimeout(r, 150));
+          }
+          await waitFrames(videoEl, 4);
         }
-        await track.applyConstraints({ advanced: [{ [name]: lowVal }] });
-        await waitFrames(videoEl, 5);
+        await track.applyConstraints({ advanced: [Object.assign({}, keepSetup, { [name]: lowVal })] });
+        await waitFrames(videoEl, 10);
         const frameA = grabLumaGrid(videoEl);
 
-        await track.applyConstraints({ advanced: [{ [name]: highVal }] });
+        await track.applyConstraints({ advanced: [Object.assign({}, keepSetup, { [name]: highVal })] });
         entry.resolved = true;
-        await waitFrames(videoEl, 6);
+        if (isModeSwitch) {
+          await new Promise(r => setTimeout(r, 320));
+        }
+        await waitFrames(videoEl, 10);
         const frameB = grabLumaGrid(videoEl);
 
         const afterSettings = track.getSettings();
@@ -246,7 +261,7 @@
         entry.pixelsChanged = diff.rmsDelta > 1.0;
 
         if (restoreVal !== undefined) {
-          await track.applyConstraints({ advanced: [{ [name]: restoreVal }] });
+          await track.applyConstraints({ advanced: [Object.assign({}, keepSetup, { [name]: restoreVal })] });
           await waitFrames(videoEl, 3);
         }
       } catch (e) {
@@ -311,12 +326,81 @@
     };
   }
 
-  async function probeInterFrameStats(numFrames = 75) {
-    // Allow 3A to settle slightly after control tests
-    await waitFrames(videoEl, 12);
-    return new Promise((resolve) => {
+  async function probeContinuousSettle(track) {
+    const caps = track.getCapabilities();
+    const out = {};
+
+    async function sampleSwitch(label, modeProp, valueProp, manualSetup) {
+      if (!Array.isArray(caps[modeProp]) || !caps[modeProp].includes("continuous")) return;
+      try {
+        await track.applyConstraints({ advanced: [manualSetup] });
+        await waitFrames(videoEl, 5);
+        const startVal = track.getSettings()[valueProp];
+        const t0 = performance.now();
+        await track.applyConstraints({ advanced: [{ [modeProp]: "continuous" }] });
+        const samples = [];
+        let lastVal = startVal;
+        let firstMovedMs = null;
+        let lastMovedMs = 0;
+        for (let i = 1; i <= 20; i++) {
+          await new Promise(r => setTimeout(r, 50));
+          // Re-apply continuous mode to force Chromium SetPhotoOptions+GetPhotoState -> VIDIOC_G_CTRL refresh
+          try { await track.applyConstraints({ advanced: [{ [modeProp]: "continuous" }] }); } catch (_) {}
+          const dtMs = Math.round(performance.now() - t0);
+          const v = track.getSettings()[valueProp];
+          samples.push({ tMs: dtMs, value: v });
+          if (v !== startVal && firstMovedMs === null) firstMovedMs = dtMs;
+          if (v !== lastVal) {
+            lastMovedMs = dtMs;
+            lastVal = v;
+          }
+        }
+        const span = Math.abs(lastVal - startVal);
+        let settle90Ms = null;
+        if (span > 0) {
+          for (const s of samples) {
+            if (Math.abs(s.value - startVal) >= 0.9 * span) {
+              settle90Ms = s.tMs;
+              break;
+            }
+          }
+        }
+        out[label] = {
+          startValue: startVal,
+          endValue: lastVal,
+          firstMovedMs,
+          settle90Ms,
+          lastMovedMs,
+          movedPast200ms: lastMovedMs >= 200,
+          samples
+        };
+      } catch (e) {
+        out[label] = { error: `${e.name}: ${e.message}` };
+      }
+    }
+
+    await sampleSwitch("whiteBalance", "whiteBalanceMode", "colorTemperature", { whiteBalanceMode: "manual", colorTemperature: 6000 });
+    await sampleSwitch("exposure", "exposureMode", "exposureTime", { exposureMode: "manual", exposureTime: 300 });
+    await sampleSwitch("focus", "focusMode", "focusDistance", { focusMode: "manual", focusDistance: 220 });
+    return out;
+  }
+
+  async function probeInterFrameStats(track, numFrames = 75) {
+    // Pin manual exposure at 166 (30fps) during F5/F6 so AE dynamic framerate cannot move rate mid-run
+    const prevMode = track ? track.getSettings().exposureMode : null;
+    if (track && prevMode) {
+      try {
+        await track.applyConstraints({ advanced: [{ exposureMode: "manual", exposureTime: 166 }] });
+      } catch (_) {}
+    }
+    await waitFrames(videoEl, 15);
+    const res = await new Promise((resolve) => {
       const dts = [];
+      const compDts = [];
       const variances = [];
+      const brightVars = [];
+      const darkVars = [];
+      let prevTs = null;
       let prevNow = null;
       let prevLuma = null;
       let seen = 0;
@@ -327,9 +411,13 @@
         const dtMean = dts.reduce((a, b) => a + b, 0) / Math.max(1, dts.length);
         const dtVar = dts.reduce((a, b) => a + (b - dtMean) * (b - dtMean), 0) / Math.max(1, dts.length);
         const dtStd = Math.sqrt(dtVar);
+        const cMean = compDts.reduce((a, b) => a + b, 0) / Math.max(1, compDts.length);
+        const cStd = Math.sqrt(compDts.reduce((a, b) => a + (b - cMean) * (b - cMean), 0) / Math.max(1, compDts.length));
         const vMean = variances.reduce((a, b) => a + b, 0) / Math.max(1, variances.length);
         const vMin = variances.length ? Math.min(...variances) : 0;
         const vMax = variances.length ? Math.max(...variances) : 0;
+        const bMean = brightVars.length ? brightVars.reduce((a, b) => a + b, 0) / brightVars.length : null;
+        const dMean = darkVars.length ? darkVars.reduce((a, b) => a + b, 0) / darkVars.length : null;
         const zeroDeltaFrames = variances.filter(v => v <= 1e-9).length;
         resolve({
           framesMeasured: seen,
@@ -337,25 +425,42 @@
           dtMsStddev: +dtStd.toFixed(3),
           dtMsMin: dts.length ? +Math.min(...dts).toFixed(3) : 0,
           dtMsMax: dts.length ? +Math.max(...dts).toFixed(3) : 0,
+          compositorDtMsStddev: +cStd.toFixed(3),
           effectiveFps: dtMean > 0 ? +(1000.0 / dtMean).toFixed(2) : 0,
           interFrameLumaVarianceMean: +vMean.toFixed(4),
           interFrameLumaVarianceMin: +vMin.toFixed(4),
           interFrameLumaVarianceMax: +vMax.toFixed(4),
+          brightPatchVarianceMean: bMean !== null ? +bMean.toFixed(4) : null,
+          darkPatchVarianceMean: dMean !== null ? +dMean.toFixed(4) : null,
           zeroVarianceFrames: zeroDeltaFrames
         });
       }
 
       function onFrame(now, metadata) {
         const cur = grabLumaGrid(videoEl, 160, 90);
-        if (prevNow !== null && prevLuma !== null) {
-          dts.push(now - prevNow);
-          let sumSq = 0;
+        // Prefer actual V4L2 camera captureTime/mediaTime over 60Hz vsync-quantized compositor `now`
+        const frameTs = (metadata && typeof metadata.captureTime === "number" && metadata.captureTime > 0)
+          ? metadata.captureTime
+          : ((metadata && typeof metadata.mediaTime === "number" && metadata.mediaTime > 0)
+              ? metadata.mediaTime * 1000.0
+              : now);
+        if (prevTs !== null && prevLuma !== null) {
+          dts.push(frameTs - prevTs);
+          compDts.push(now - prevNow);
+          let sumSq = 0, bSq = 0, bCnt = 0, dSq = 0, dCnt = 0;
           for (let i = 0; i < cur.luma.length; i++) {
             const d = cur.luma[i] - prevLuma[i];
-            sumSq += d * d;
+            const sq = d * d;
+            sumSq += sq;
+            const avgY = 0.5 * (cur.luma[i] + prevLuma[i]);
+            if (avgY >= 160) { bSq += sq; bCnt++; }
+            else if (avgY <= 90) { dSq += sq; dCnt++; }
           }
           variances.push(sumSq / cur.luma.length);
+          if (bCnt >= 50) brightVars.push(bSq / bCnt);
+          if (dCnt >= 50) darkVars.push(dSq / dCnt);
         }
+        prevTs = frameTs;
         prevNow = now;
         prevLuma = cur.luma;
         seen++;
@@ -367,9 +472,15 @@
       }
       videoEl.requestVideoFrameCallback(onFrame);
     });
+    if (track && prevMode) {
+      try {
+        await track.applyConstraints({ advanced: [{ exposureMode: prevMode }] });
+      } catch (_) {}
+    }
+    return res;
   }
 
-  function mungeVideoBitrateSdp(sdp, minKbps = 6000, startKbps = 8000, maxKbps = 10000) {
+  function mungeVideoBitrateSdp(sdp, startKbps = 3400, maxKbps = 10000) {
     const lines = sdp.split("\r\n");
     const out = [];
     let inVideo = false;
@@ -384,11 +495,11 @@
         continue;
       }
       if (inVideo && line.startsWith("a=fmtp:") && !line.includes("x-google-start-bitrate")) {
-        line += `;x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+        line += `;x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
       }
       out.push(line);
       if (inVideo && line.startsWith("c=IN ")) {
-        out.push(`b=AS:${startKbps}`);
+        out.push(`b=AS:${maxKbps}`);
       }
     }
     return out.join("\r\n");
@@ -402,11 +513,10 @@
 
     const senders = [];
     for (const track of stream.getVideoTracks()) {
-      try { track.contentHint = "detail"; } catch (_) {}
       senders.push(pc1.addTrack(track, stream));
     }
 
-    async function enforce1080p8Mbps() {
+    async function enforce1080p() {
       for (const sender of senders) {
         try {
           const params = sender.getParameters();
@@ -414,7 +524,7 @@
           if (!params.encodings || params.encodings.length === 0) {
             params.encodings = [{}];
           }
-          params.encodings[0].maxBitrate = 8000000;
+          params.encodings[0].maxBitrate = 6000000;
           params.encodings[0].scaleResolutionDownBy = 1.0;
           params.encodings[0].maxFramerate = 30;
           await sender.setParameters(params);
@@ -422,18 +532,16 @@
       }
     }
 
-    await enforce1080p8Mbps();
+    await enforce1080p();
 
     const offer = await pc1.createOffer();
-    offer.sdp = mungeVideoBitrateSdp(offer.sdp, 6000, 8000, 10000);
     await pc1.setLocalDescription(offer);
     await pc2.setRemoteDescription(offer);
     const answer = await pc2.createAnswer();
-    answer.sdp = mungeVideoBitrateSdp(answer.sdp, 6000, 8000, 10000);
     await pc2.setLocalDescription(answer);
     await pc1.setRemoteDescription(answer);
 
-    await enforce1080p8Mbps();
+    await enforce1080p();
 
     await new Promise(r => setTimeout(r, 1200));
     const s1 = await pc1.getStats();
@@ -560,14 +668,15 @@
       const before = await navigator.mediaDevices.enumerateDevices();
       report.enumerateBeforePermission = dumpDevices(before);
 
-      // Request initial permission to unlock full labels + PTZ capabilities
+      // Request initial permission to unlock full labels + PTZ capabilities (when supported)
       setStatus("Requesting camera stream...");
+      const wantPtz = profileHasPtz(profile);
       let target = pickTargetVideo(before, profile, state);
       let opened = await openTrack(target ? target.deviceId : undefined, {
         width: { ideal: 1920 },
         height: { ideal: 1080 },
         frameRate: { ideal: 30 }
-      });
+      }, wantPtz);
 
       const after = await navigator.mediaDevices.enumerateDevices();
       report.enumerateAfterPermission = dumpDevices(after);
@@ -580,7 +689,7 @@
           width: { ideal: 1920 },
           height: { ideal: 1080 },
           frameRate: { ideal: 30 }
-        });
+        }, wantPtz);
       }
 
       const activeId = opened.track.getSettings().deviceId;
@@ -599,14 +708,48 @@
       }
 
       report.capabilities = opened.track.getCapabilities();
+      report.deviceCapabilities = (activeDev && typeof activeDev.getCapabilities === "function")
+        ? activeDev.getCapabilities()
+        : null;
       report.settings = opened.track.getSettings();
 
       if (mode !== "ident") {
+        setStatus("Measuring fresh-start defaults baseline (sharpness=128)...");
+        report.defaultsBaseline = {
+          settings: opened.track.getSettings(),
+          interFrame: await probeInterFrameStats(opened.track, 50),
+          rtcStats: await probeRtcStats(opened.stream, 2200)
+        };
+
         setStatus("Probing controls (applyConstraints + pixel delta)...");
         report.controls = await probeControls(opened.track);
 
+        setStatus("Probing continuous 3A settle timing (50ms intervals over 1000ms)...");
+        report.continuousSettle = await probeContinuousSettle(opened.track);
+
+        // Restore fresh-open profile defaults before post-control F5/F6/bitrate
+        try {
+          const initS = report.settings || {};
+          const caps = report.capabilities || {};
+          const restore = {};
+          for (const k of ["sharpness", "brightness", "contrast", "saturation"]) {
+            if (typeof initS[k] === "number") restore[k] = initS[k];
+          }
+          if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes("continuous")) {
+            restore.whiteBalanceMode = "continuous";
+          }
+          if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes("continuous")) {
+            restore.exposureMode = "continuous";
+          }
+          if (Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+            restore.focusMode = "continuous";
+          }
+          await opened.track.applyConstraints({ advanced: [restore] });
+          await waitFrames(videoEl, 10);
+        } catch (_) {}
+
         setStatus("Measuring inter-frame delta & variance (requestVideoFrameCallback)...");
-        report.interFrame = await probeInterFrameStats(70);
+        report.interFrame = await probeInterFrameStats(opened.track, 70);
 
         setStatus("Measuring RTCPeerConnection getStats() fps & bitrate...");
         report.rtcStats = await probeRtcStats(opened.stream, 2400);
